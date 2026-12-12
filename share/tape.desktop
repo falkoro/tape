@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=Tape
-Comment=One line on what it does
+Comment=Cut and tidy voice recordings
 Exec=tape %f
 Icon=tape
 Terminal=false
-Categories=Utility;
+Categories=AudioVideo;Audio;AudioVideoEditing;
 StartupWMClass=tape
