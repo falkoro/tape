@@ -20,6 +20,9 @@ target_include_directories(tape_core PUBLIC src)
 target_link_libraries(tape_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Multimedia)
 target_compile_options(tape_core PUBLIC -Wall -Wextra)
+# The waveform view is a QML type in the Tape module, so qmllint knows it too
+# (`qmllint -I build`).
+qt_add_qml_module(tape_core URI Tape VERSION 1.0 NO_PLUGIN OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/Tape)
 
 add_executable(tape src/main.cpp src/resources.qrc)
 target_link_libraries(tape PRIVATE tape_core)

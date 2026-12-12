@@ -12,8 +12,10 @@
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <QProcess>
 
 #include "backend.h"
+#include "filepicker.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -161,18 +163,133 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
     return found;
 }
 
+// The portal can't be reached in a test; the window never needs it here.
+class FakePicker : public FilePicker {
+    Q_OBJECT
+
+public:
+    using FilePicker::FilePicker;
+    void openAudio() override { ++opened; }
+    int opened = 0;
+};
+
+bool generate(const QString &path, const QString &lavfi) {
+    QProcess ffmpeg;
+    ffmpeg.start("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", lavfi, path});
+    return ffmpeg.waitForFinished(30000) && ffmpeg.exitCode() == 0;
+}
+
+// A backend with a generated 5-second tone open, its cache in `dir`.
+bool openTone(Backend &backend, const QTemporaryDir &dir) {
+    if (!generate(dir.filePath("tone.wav"), "sine=frequency=300:sample_rate=48000:duration=5"))
+        return false;
+    QSignalSpy changed(&backend, &Backend::changed);
+    backend.open(dir.filePath("tone.wav"));
+    return QTest::qWaitFor([&] { return backend.ready() || !backend.error().isEmpty(); }, 10000) && backend.ready();
+}
+
 } // namespace
+
+void qml_register_types_Tape();
 
 class TapeTests : public QObject {
     Q_OBJECT
 
 private slots:
-    void initTestCase() { QQuickStyle::setStyle("Material"); }
+    void initTestCase() {
+        QQuickStyle::setStyle("Material");
+        qml_register_types_Tape();
+    }
 
-    void primaryActionCounts() {
-        Backend backend;
-        backend.primaryAction();
-        QCOMPARE(backend.count(), 1);
+    void backendEditsWithUndo() {
+        QTemporaryDir dir;
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        QVERIFY(openTone(backend, dir));
+        QCOMPARE(backend.length(), 5 * 48000);
+        QVERIFY(!backend.unexported());
+
+        backend.move(1);
+        backend.markIn();
+        backend.move(1);
+        backend.markOut();
+        QCOMPARE(backend.selStart(), 48000);
+        QCOMPARE(backend.selEnd(), 96000);
+        backend.cut();
+        QCOMPARE(backend.length(), 4 * 48000);
+        QCOMPARE(backend.removed(), 48000);
+        QCOMPARE(backend.position(), 48000);
+        QVERIFY(!backend.hasSelection());
+        QVERIFY(backend.unexported());
+
+        backend.extend(0.5);
+        QCOMPARE(backend.selStart(), 48000);
+        QCOMPARE(backend.selEnd(), 72000);
+        backend.silence();
+        backend.volume(1);
+        QVERIFY(backend.canUndo());
+        backend.undo();
+        backend.undo();
+        backend.undo();
+        QCOMPARE(backend.length(), 5 * 48000);
+        // Undoing back to the file as it was leaves nothing to export.
+        QVERIFY(!backend.unexported());
+        backend.redo();
+        QVERIFY(backend.unexported());
+
+        // Without a selection, an edit that needs one says so.
+        backend.clearSelection();
+        backend.cut();
+        QVERIFY(backend.message().contains("Select a part first"));
+
+        backend.seek(0);
+        backend.jump(1);
+        QCOMPARE(backend.position(), 48000); // the cut
+        backend.jump(1);
+        QCOMPARE(backend.position(), backend.length());
+    }
+
+    void backendExportsNextToTheSource() {
+        QTemporaryDir dir;
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        QVERIFY(openTone(backend, dir));
+        backend.select(0, 48000);
+        backend.cut();
+        QVERIFY(backend.unexported());
+        backend.exportAs("flac");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(dir.filePath("tone (edited).flac")), 10000);
+        QTRY_VERIFY(!backend.unexported());
+        QVERIFY(backend.message().contains("tone (edited).flac"));
+        backend.exportAs("flac");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(dir.filePath("tone (edited 2).flac")), 10000);
+    }
+
+    void backendPlaysOrSaysWhy() {
+        // This machine may have no audio output; then the window must say so.
+        QTemporaryDir dir;
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        QVERIFY(openTone(backend, dir));
+        backend.togglePlay();
+        QVERIFY2(backend.playing() || backend.message().contains("audio output"), qPrintable(backend.message()));
+        if (backend.playing()) {
+            // An edit while playing keeps playing, on the same moment.
+            backend.select(3 * 48000, 4 * 48000);
+            backend.cut();
+            QVERIFY(backend.playing());
+            backend.stop();
+            QVERIFY(!backend.playing());
+        }
+    }
+
+    void backendSaysWhenItCantRead() {
+        QTemporaryDir dir;
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        QFile junk(dir.filePath("junk.wav"));
+        QVERIFY(junk.open(QIODevice::WriteOnly) && junk.write(QByteArray(2048, 'x')) == 2048);
+        junk.close();
+        backend.open(junk.fileName());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.error().isEmpty(), 10000);
+        QVERIFY(backend.error().contains("can't read"));
+        QVERIFY(!backend.ready());
     }
 
     void themeFallsBack() {
@@ -362,13 +479,15 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
-    void windowLoadsAndAnswersTheKeyboard() {
+    void windowEditsFromTheKeyboard() {
         // A temp language and theme, so the test never depends on the desktop's.
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
-        Backend backend;
+        auto *picker = new FakePicker;
+        Backend backend(picker, dir.filePath("cache"));
+        QVERIFY(openTone(backend, dir));
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -387,28 +506,99 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
-        auto *count = item(window->contentItem(), "count");
-        QVERIFY(count);
-        QTest::keyClick(window, Qt::Key_Space);
-        QCOMPARE(count->property("text").toString(), QString("1 press"));
-        QTest::keyClick(window, Qt::Key_Space);
-        QCOMPARE(count->property("text").toString(), QString("2 presses"));
-        QCOMPARE(backend.count(), 2);
+        auto *time = item(window->contentItem(), "time");
+        QVERIFY(time);
+        QCOMPARE(time->property("text").toString(), QString("0:00.0 / 0:05"));
 
-        // The caption reads on the accent: black on the fallback yellow.
-        auto *button = item(window->contentItem(), "countButton");
-        QVERIFY(button);
-        QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
-                 theme.accentForeground());
+        // Select the third second and cut it.
+        QTest::keyClick(window, Qt::Key_Right);
+        QTest::keyClick(window, Qt::Key_Right);
+        QTest::keyClick(window, Qt::Key_I);
+        QTest::keyClick(window, Qt::Key_Right);
+        QTest::keyClick(window, Qt::Key_O);
+        QVERIFY(backend.hasSelection());
+        QVERIFY(item(window->contentItem(), "selection")->isVisible());
+        QTest::keyClick(window, Qt::Key_X);
+        QCOMPARE(backend.length(), 4 * 48000);
+        QCOMPARE(time->property("text").toString(), QString("0:02.0 / 0:04"));
+        QCOMPARE(item(window->contentItem(), "removed")->property("text").toString(), QString("−0:01 cut"));
+
+        // Shift+arrows select; S silences, + and − change the volume.
+        QTest::keyClick(window, Qt::Key_Right, Qt::ShiftModifier);
+        QCOMPARE(backend.selEnd() - backend.selStart(), 4800);
+        QTest::keyClick(window, Qt::Key_S);
+        QTest::keyClick(window, Qt::Key_Plus);
+        QVERIFY(backend.message().contains("1 dB louder"));
+        QTest::keyClick(window, Qt::Key_Minus);
+        QVERIFY(backend.message().contains("1 dB quieter"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QVERIFY(!backend.hasSelection());
+
+        // Undo all four edits, then redo one.
+        for (int i = 0; i < 4; ++i)
+            QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(backend.length(), 5 * 48000);
+        QVERIFY(!backend.unexported());
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(backend.length(), 4 * 48000);
+
+        // Q asks first when there is unexported work; Escape keeps working.
+        auto *quitDialog = window->findChild<QObject *>("quitDialog");
+        QVERIFY(quitDialog);
+        QTest::keyClick(window, Qt::Key_Q);
+        QTRY_VERIFY(quitDialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!quitDialog->property("visible").toBool());
+        QVERIFY(window->isVisible());
+
+        // Ctrl+E picks a format and exports next to the original.
+        auto *exportPopup = window->findChild<QObject *>("exportPopup");
+        QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
+        QTRY_VERIFY(exportPopup->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Down); // wav, then flac
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(dir.filePath("tone (edited).flac")), 10000);
+        QTRY_VERIFY(!backend.unexported());
+
+        // Ctrl+O asks the portal (once the popup has animated away).
+        QTRY_VERIFY(!exportPopup->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
+        QCOMPARE(picker->opened, 1);
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');
         QTRY_VERIFY(help->property("opened").toBool());
+        // While the shortcuts show, keys don't edit behind them.
+        QTest::keyClick(window, Qt::Key_X);
+        QCOMPARE(backend.length(), 4 * 48000);
         // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+
+    void windowSaysWhatIsWrong() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QVERIFY(item(window->contentItem(), "empty")->isVisible());
+
+        backend.open(dir.filePath("missing.wav"));
+        auto *problem = item(window->contentItem(), "problem");
+        QTRY_VERIFY_WITH_TIMEOUT(problem->isVisible(), 10000);
+        QVERIFY(problem->property("text").toString().contains("doesn't exist"));
+        QVERIFY(!item(window->contentItem(), "wave")->isVisible());
         QCoreApplication::removeTranslator(&translator);
     }
 };
