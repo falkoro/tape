@@ -1,7 +1,17 @@
 {
-  "%Ln presses": { "one": "%Ln press", "other": "%Ln presses" },
+  "%1 already exists, and Tape never overwrites a file.": "%1 already exists, and Tape never overwrites a file.",
+  "%Ln presses": {
+    "one": "%Ln press",
+    "other": "%Ln presses"
+  },
+  "Could not move the export into place as %1.": "Could not move the export into place as %1.",
   "Count": "Count",
   "Count one more": "Count one more",
+  "Nothing is left to export.": "Nothing is left to export.",
   "Quit": "Quit",
-  "Show or hide the shortcuts": "Show or hide the shortcuts"
+  "Show or hide the shortcuts": "Show or hide the shortcuts",
+  "Tape exports WAV, FLAC, MP3, Opus or M4A, not \"%1\".": "Tape exports WAV, FLAC, MP3, Opus or M4A, not \"%1\".",
+  "Tape needs ffmpeg to export. Install it with: omarchy-pkg-add ffmpeg": "Tape needs ffmpeg to export. Install it with: omarchy-pkg-add ffmpeg",
+  "ffmpeg could not export: %1": "ffmpeg could not export: %1",
+  "it stopped without saying why": "it stopped without saying why"
 }

@@ -1,0 +1,388 @@
+// The engine without a window: the edit list and undo, the playback reader
+// (checked on its samples), the export graph and files, and decoding.
+
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QProcess>
+#include <QTemporaryDir>
+#include <QtTest>
+#include <cmath>
+
+#include "editlist.h"
+#include "editreader.h"
+#include "exporter.h"
+
+namespace {
+
+// Test audio is always generated: ffmpeg's lavfi sources, never recordings.
+bool generate(const QString &path, const QString &lavfi, const QStringList &extra = {}) {
+    QProcess ffmpeg;
+    ffmpeg.start("ffmpeg", QStringList{"-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", lavfi} + extra + QStringList{path});
+    return ffmpeg.waitForFinished(30000) && ffmpeg.exitCode() == 0;
+}
+
+// The file's first audio stream, as interleaved float samples.
+QVector<float> decode(const QString &path) {
+    QProcess ffmpeg;
+    ffmpeg.start("ffmpeg", {"-nostdin", "-loglevel", "error", "-i", path, "-map", "0:a:0", "-f", "f32le", "-"});
+    ffmpeg.waitForFinished(30000);
+    const QByteArray bytes = ffmpeg.readAllStandardOutput();
+    QVector<float> samples(bytes.size() / 4);
+    memcpy(samples.data(), bytes.constData(), samples.size() * 4);
+    return samples;
+}
+
+double probeSeconds(const QString &path) {
+    QProcess ffprobe;
+    ffprobe.start("ffprobe", {"-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path});
+    ffprobe.waitForFinished(30000);
+    return ffprobe.readAllStandardOutput().trimmed().toDouble();
+}
+
+QVector<float> readAll(EditReader &reader, qint64 chunk) {
+    QVector<float> out;
+    QVector<float> buffer(chunk * reader.channels());
+    while (qint64 n = reader.read(buffer.data(), chunk))
+        out += buffer.mid(0, n * reader.channels());
+    return out;
+}
+
+bool exportAndWait(Export &job, const QString &input, const EditList &edits, int rate, const QString &format,
+                   const QString &target, bool countUp, QString *result) {
+    bool ok = false;
+    QEventLoop loop;
+    QObject::connect(&job, &Export::finished, &loop, [&](const QString &path) { *result = path; ok = true; loop.quit(); });
+    QObject::connect(&job, &Export::failed, &loop, [&](const QString &message) { *result = message; loop.quit(); });
+    job.start(input, edits, rate, format, target, countUp);
+    if (job.running())
+        loop.exec();
+    return ok;
+}
+
+} // namespace
+
+class CoreTests : public QObject {
+    Q_OBJECT
+
+private slots:
+    // The edit list and undo.
+
+    void cutMiddle() {
+        EditList list = EditList::whole(10000);
+        list.cut(2000, 3000);
+        QCOMPARE(list.length(), 9000);
+        QCOMPARE(list.stretches.size(), 2);
+        QCOMPARE(list.stretches[0], (Stretch{0, 2000}));
+        QCOMPARE(list.stretches[1], (Stretch{3000, 10000}));
+        QCOMPARE(list.joins(), QVector<qint64>{2000});
+        // A second cut is in output frames: what is heard after the first.
+        list.cut(1500, 2500);
+        QCOMPARE(list.stretches[0], (Stretch{0, 1500}));
+        QCOMPARE(list.stretches[1], (Stretch{3500, 10000}));
+    }
+
+    void cutAll() {
+        EditList list = EditList::whole(10000);
+        list.cut(0, 10000);
+        QCOMPARE(list.length(), 0);
+        QVERIFY(list.stretches.isEmpty());
+        QCOMPARE(list.toSource(0), 0);
+    }
+
+    void trimKeepsSelection() {
+        EditList list = EditList::whole(10000);
+        list.cut(1000, 2000);
+        list.trim(500, 4000);
+        QCOMPARE(list.length(), 3500);
+        QCOMPARE(list.stretches[0], (Stretch{500, 1000}));
+        QCOMPARE(list.stretches[1], (Stretch{2000, 5000}));
+    }
+
+    void silenceMutesRange() {
+        EditList list = EditList::whole(10000);
+        list.silence(100, 200);
+        QCOMPARE(list.length(), 10000);
+        QCOMPARE(list.stretches.size(), 3);
+        QVERIFY(list.stretches[1].mute);
+        QCOMPARE(list.stretches[1].gain(), 0.0f);
+        // Louder silence is still silence.
+        list.changeGain(0, 10000, 1);
+        QCOMPARE(list.stretches[1].gain(), 0.0f);
+    }
+
+    void gainSplitsAndMerges() {
+        EditList list = EditList::whole(10000);
+        list.changeGain(100, 200, 1);
+        QCOMPARE(list.stretches.size(), 3);
+        QCOMPARE(list.stretches[1].gainDb, 1.0);
+        QVERIFY(std::abs(list.stretches[1].gain() - 1.12202f) < 1e-4);
+        list.changeGain(100, 200, -1);
+        QCOMPARE(list, EditList::whole(10000));
+    }
+
+    void mapsBetweenOutputAndSource() {
+        EditList list = EditList::whole(10000);
+        list.cut(2000, 3000);
+        QCOMPARE(list.toSource(2500), 3500);
+        QCOMPARE(list.toOutput(3500), 2500);
+        QCOMPARE(list.toOutput(2500), 2000); // a cut frame lands on the cut
+    }
+
+    void undoRedoSnapshots() {
+        EditList list = EditList::whole(10000);
+        History history;
+        QVERIFY(!history.canUndo());
+        history.push(list);
+        list.cut(0, 1000);
+        history.push(list);
+        list.cut(0, 1000);
+        QCOMPARE(list.length(), 8000);
+        list = history.undo(list);
+        list = history.undo(list);
+        QCOMPARE(list, EditList::whole(10000));
+        QVERIFY(!history.canUndo());
+        list = history.redo(list);
+        QCOMPARE(list.length(), 9000);
+        // A new edit forgets what could be redone.
+        history.push(list);
+        list.silence(0, 10);
+        QVERIFY(!history.canRedo());
+    }
+
+    void jsonRoundTrip() {
+        EditList list = EditList::whole(48000);
+        list.cut(4800, 9600);
+        list.silence(0, 480);
+        list.changeGain(20000, 30000, -3);
+        const QJsonObject json = list.toJson(48000);
+        QString error;
+        const auto back = EditList::fromJson(QJsonDocument::fromJson(QJsonDocument(json).toJson()).object(), 48000, 48000, &error);
+        QVERIFY2(back, qPrintable(error));
+        QCOMPARE(*back, list);
+    }
+
+    void jsonRejectsOutOfRange() {
+        QString error;
+        const QJsonObject past{{"version", 1}, {"stretches", QJsonArray{QJsonObject{{"start", 0.5}, {"end", 2.0}}}}};
+        QVERIFY(!EditList::fromJson(past, 48000, 48000, &error));
+        QVERIFY(!error.isEmpty());
+        const QJsonObject backwards{{"version", 1}, {"stretches", QJsonArray{QJsonObject{{"start", 0.5}, {"end", 0.6}},
+                                                                             QJsonObject{{"start", 0.1}, {"end", 0.2}}}}};
+        QVERIFY(!EditList::fromJson(backwards, 48000, 48000, &error));
+        QVERIFY(!EditList::fromJson(QJsonObject{{"stretches", 3}}, 48000, 48000, &error));
+    }
+
+    // The playback reader, on its samples.
+
+    void readerCountsFrames() {
+        QVector<float> data(2 * 10000);
+        for (int i = 0; i < data.size(); ++i)
+            data[i] = float(std::sin(i * 0.01));
+        EditList list = EditList::whole(10000);
+        list.cut(2000, 3000);
+        list.silence(5000, 5100);
+        list.cut(7000, 7003);
+        for (qint64 chunk : {1, 7, 4096}) {
+            EditReader reader(data.constData(), 10000, 2, 48000);
+            reader.setEdits(list);
+            QCOMPARE(readAll(reader, chunk).size(), 2 * list.length());
+        }
+    }
+
+    void readerCrossfadeOnDc() {
+        // A constant signal crossfaded with itself stays constant: no dip
+        // and no click at the cut.
+        QVector<float> data(48000, 0.5f);
+        EditList list = EditList::whole(48000);
+        list.cut(10000, 20000);
+        list.cut(15000, 16000);
+        EditReader reader(data.constData(), 48000, 1, 48000);
+        reader.setEdits(list);
+        const QVector<float> out = readAll(reader, 1000);
+        QCOMPARE(out.size(), list.length());
+        for (float s : out)
+            QVERIFY(std::abs(s - 0.5f) < 1e-6);
+    }
+
+    void readerRampAtSilence() {
+        const int rate = 48000, fade = rate / 200;
+        QVector<float> data(rate, 1.0f);
+        EditList list = EditList::whole(rate);
+        list.silence(10000, 20000);
+        EditReader reader(data.constData(), rate, 1, rate);
+        reader.setEdits(list);
+        const QVector<float> out = readAll(reader, 512);
+        QCOMPARE(out.size(), rate);
+        for (int i = 0; i < 10000 - fade; ++i)
+            QCOMPARE(out[i], 1.0f);
+        for (int i = 10000 - fade + 1; i < 10000 + fade; ++i)
+            QVERIFY(out[i] < out[i - 1]); // falls smoothly to silence
+        QVERIFY(out[10000 - fade] < 1.0f && out[10000 + fade - 1] > 0.0f);
+        for (int i = 10000 + fade; i < 20000 - fade; ++i)
+            QCOMPARE(out[i], 0.0f);
+        for (int i = 20000 - fade + 1; i < 20000 + fade; ++i)
+            QVERIFY(out[i] > out[i - 1]); // and rises out of it
+        for (int i = 20000 + fade; i < rate; ++i)
+            QCOMPARE(out[i], 1.0f);
+    }
+
+    void readerShortStretch() {
+        // Four frames left between two cuts: the fades shrink to fit, and
+        // nothing is read from outside the source.
+        QVector<float> data(1000, 0.25f);
+        EditList list = EditList::whole(1000);
+        list.cut(500, 900);
+        list.cut(504, 590);
+        QCOMPARE(list.stretches[1].length(), 4);
+        QCOMPARE(list.fadeFrames(0, 48000), 2);
+        EditReader reader(data.constData(), 1000, 1, 48000);
+        reader.setEdits(list);
+        const QVector<float> out = readAll(reader, 3);
+        QCOMPARE(out.size(), list.length());
+        for (float s : out)
+            QVERIFY(std::abs(s - 0.25f) < 1e-6);
+    }
+
+    void readerGain() {
+        QVector<float> data(1000, 0.1f);
+        EditList list = EditList::whole(1000);
+        list.changeGain(0, 1000, 6);
+        EditReader reader(data.constData(), 1000, 1, 48000);
+        reader.setEdits(list);
+        const QVector<float> out = readAll(reader, 100);
+        QVERIFY(std::abs(out[500] - 0.1995f) < 1e-4);
+    }
+
+    void readerSeekAndEnd() {
+        QVector<float> data(1000);
+        for (int i = 0; i < 1000; ++i)
+            data[i] = float(i);
+        EditReader reader(data.constData(), 1000, 1, 48000);
+        reader.seek(100);
+        reader.setEnd(110);
+        const QVector<float> out = readAll(reader, 64);
+        QCOMPARE(out.size(), 10);
+        QCOMPARE(out[0], 100.0f);
+        QCOMPARE(reader.position(), 110);
+        // A new edit list keeps the position inside it.
+        reader.setEnd(-1);
+        reader.seek(900);
+        reader.setEdits([] { EditList l = EditList::whole(1000); l.cut(0, 500); return l; }());
+        QCOMPARE(reader.position(), 500);
+    }
+
+    // The export.
+
+    void graphSingleStretch() {
+        QCOMPARE(filterGraph(EditList::whole(48000), 48000),
+                 QString("[0:a:0]atrim=start_sample=0:end_sample=48000,asetpts=PTS-STARTPTS,volume=0.000000dB[out]"));
+    }
+
+    void graphCutHasCrossfade() {
+        EditList list = EditList::whole(48000);
+        list.cut(10000, 20000);
+        list.silence(0, 1000);
+        QCOMPARE(filterGraph(list, 48000),
+                 QString("[0:a:0]atrim=start_sample=0:end_sample=1240,asetpts=PTS-STARTPTS,volume=0[s0];"
+                         "[0:a:0]atrim=start_sample=760:end_sample=10240,asetpts=PTS-STARTPTS,volume=0.000000dB[s1];"
+                         "[0:a:0]atrim=start_sample=19760:end_sample=48000,asetpts=PTS-STARTPTS,volume=0.000000dB[s2];"
+                         "[s0][s1]acrossfade=ns=480:c1=tri:c2=tri[j1];"
+                         "[j1][s2]acrossfade=ns=480:c1=tri:c2=tri[out]"));
+    }
+
+    void exportPathCountsUp() {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("talk.m4a");
+        QCOMPARE(exportPath(source, "wav"), dir.filePath("talk (edited).wav"));
+        QVERIFY(QFile(dir.filePath("talk (edited).wav")).open(QIODevice::WriteOnly));
+        QCOMPARE(exportPath(source, "wav"), dir.filePath("talk (edited 2).wav"));
+        QVERIFY(QFile(dir.filePath("talk (edited 2).wav")).open(QIODevice::WriteOnly));
+        QCOMPARE(exportPath(source, "wav"), dir.filePath("talk (edited 3).wav"));
+        QCOMPARE(exportPath(source, "mp3"), dir.filePath("talk (edited).mp3"));
+    }
+
+    void placeRefusesExisting() {
+        QTemporaryDir dir;
+        QFile a(dir.filePath("a")), b(dir.filePath("b"));
+        QVERIFY(a.open(QIODevice::WriteOnly) && a.write("new") == 3);
+        QVERIFY(b.open(QIODevice::WriteOnly) && b.write("old") == 3);
+        a.close(), b.close();
+        QVERIFY(!placeWithoutOverwrite(a.fileName(), b.fileName()));
+        QVERIFY(b.open(QIODevice::ReadOnly));
+        QCOMPARE(b.readAll(), QByteArray("old"));
+        QVERIFY(placeWithoutOverwrite(a.fileName(), dir.filePath("c")));
+    }
+
+    void exportMatchesReader() {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("tone.wav");
+        QVERIFY(generate(source, "sine=frequency=440:sample_rate=48000:duration=1", {"-c:a", "pcm_f32le"}));
+        const QVector<float> input = decode(source);
+        QCOMPARE(input.size(), 48000);
+
+        EditList list = EditList::whole(48000);
+        list.cut(14400, 24000);
+        list.changeGain(30000, 36000, -6);
+        QString result;
+        Export job;
+        QVERIFY2(exportAndWait(job, source, list, 48000, "wav", exportPath(source, "wav"), true, &result), qPrintable(result));
+        QCOMPARE(result, dir.filePath("tone (edited).wav"));
+        const QVector<float> exported = decode(result);
+        QCOMPARE(exported.size(), list.length());
+
+        EditReader reader(input.constData(), 48000, 1, 48000);
+        reader.setEdits(list);
+        const QVector<float> played = readAll(reader, 4096);
+        float worst = 0;
+        for (int i = 0; i < played.size(); ++i)
+            worst = std::max(worst, std::abs(played[i] - exported[i]));
+        // 16-bit WAV, and ffmpeg's crossfade steps a half sample differently.
+        QVERIFY2(worst < 0.01f, qPrintable(QString::number(worst)));
+        // The source is untouched, and a second export counts up.
+        QCOMPARE(decode(source), input);
+        QVERIFY(exportAndWait(job, source, list, 48000, "wav", exportPath(source, "wav"), true, &result));
+        QCOMPARE(result, dir.filePath("tone (edited 2).wav"));
+        // No temp files are left behind.
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden).size(), 3);
+    }
+
+    void exportAllFormats() {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("voice.flac");
+        QVERIFY(generate(source, "sine=frequency=220:sample_rate=44100:duration=3"));
+        EditList list = EditList::whole(3 * 44100);
+        list.cut(44100, 2 * 44100);
+        Export job;
+        for (const QString &format : exportFormats()) {
+            QString result;
+            QVERIFY2(exportAndWait(job, source, list, 44100, format, exportPath(source, format), true, &result), qPrintable(format + ": " + result));
+            QVERIFY2(std::abs(probeSeconds(result) - 2.0) < 0.06, qPrintable(format + ": " + QString::number(probeSeconds(result))));
+        }
+    }
+
+    void exportRefusesExistingTarget() {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("tone.wav");
+        QVERIFY(generate(source, "sine=duration=0.5"));
+        QFile taken(dir.filePath("out.wav"));
+        QVERIFY(taken.open(QIODevice::WriteOnly) && taken.write("keep") == 4);
+        taken.close();
+        Export job;
+        QString result;
+        QVERIFY(!exportAndWait(job, source, EditList::whole(22050), 44100, "wav", taken.fileName(), false, &result));
+        QVERIFY(result.contains("never overwrites"));
+        QVERIFY(taken.open(QIODevice::ReadOnly));
+        QCOMPARE(taken.readAll(), QByteArray("keep"));
+    }
+
+    void exportEmptyListFails() {
+        Export job;
+        QString result;
+        QVERIFY(!exportAndWait(job, "x.wav", EditList(), 48000, "wav", "/tmp/never.wav", false, &result));
+        QVERIFY(result.contains("Nothing"));
+    }
+};
+
+QTEST_GUILESS_MAIN(CoreTests)
+#include "core_tests.moc"
