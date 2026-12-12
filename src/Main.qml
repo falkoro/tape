@@ -37,8 +37,9 @@ ApplicationWindow {
     function clock(frames, tenths) {
         if (backend.rate <= 0)
             return ""
-        // Named by the Omarchy language, so it re-renders on a switch.
-        const locale = Qt.locale(translator.language)
+        // Omarchy's format locale for the language (ar uses ar-AE: Western digits), the
+        // same one the ruler uses; reading translator.language re-renders on a switch.
+        const locale = Qt.locale(translator.language === "" ? "" : Qt.locale().name)
         const total = Math.max(0, frames) / backend.rate
         const minutes = Math.floor(total / 60)
         const rest = tenths ? Math.floor((total - minutes * 60) * 10) / 10 : Math.floor(total - minutes * 60)
@@ -180,7 +181,7 @@ ApplicationWindow {
                     viewLength: win.viewLength
                     waveColor: theme.accent
                     mutedColor: win.mutedColor
-                    selectionColor: theme.colors.selection
+                    selectionColor: Qt.alpha(theme.accent, 0.22)
                     playheadColor: theme.foreground
                     rulerColor: win.mutedColor
 
