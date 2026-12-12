@@ -48,10 +48,21 @@ ApplicationWindow {
     }
 
     function quit() {
+        opening = false
         if (backend.unexported && !leaving)
             quitDialog.open()
         else
             Qt.quit()
+    }
+
+    // Opening another file drops the edits, so it asks first like quitting.
+    property bool opening: false
+    function openFile() {
+        opening = true
+        if (backend.unexported)
+            quitDialog.open()
+        else
+            backend.openDialog()
     }
 
     function zoom(factor, atX) {
@@ -115,7 +126,7 @@ ApplicationWindow {
     Shortcut { sequence: "="; enabled: win.keys; onActivated: backend.volume(1) }
     Shortcut { sequence: "-"; enabled: win.keys; onActivated: backend.volume(-1) }
     Shortcut { sequence: "Ctrl+E"; enabled: win.keys && backend.ready; onActivated: exportPopup.open() }
-    Shortcut { sequence: "Ctrl+O"; enabled: win.keys; onActivated: backend.openDialog() }
+    Shortcut { sequence: "Ctrl+O"; enabled: win.keys; onActivated: win.openFile() }
     Shortcut { sequence: "Ctrl+Z"; enabled: win.keys; onActivated: backend.undo() }
     Shortcut { sequence: "Ctrl+Shift+Z"; enabled: win.keys; onActivated: backend.redo() }
     Shortcut { sequence: "Ctrl++"; enabled: win.keys; onActivated: win.zoom(0.5, wave.width / 2) }
@@ -422,7 +433,7 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        title: qsTr("Quit without exporting?")
+        title: win.opening ? qsTr("Open another recording without exporting?") : qsTr("Quit without exporting?")
         Material.roundedScale: theme.radius
         background: Rectangle {
             color: theme.background
@@ -455,12 +466,17 @@ ApplicationWindow {
             }
             Button {
                 objectName: "quitAnyway"
-                text: qsTr("Quit anyway")
+                text: win.opening ? qsTr("Open anyway") : qsTr("Quit anyway")
                 flat: true
                 Material.roundedScale: theme.radius
                 onClicked: {
-                    win.leaving = true
-                    Qt.quit()
+                    quitDialog.close()
+                    if (win.opening) {
+                        backend.openDialog()
+                    } else {
+                        win.leaving = true
+                        Qt.quit()
+                    }
                 }
             }
             Button {

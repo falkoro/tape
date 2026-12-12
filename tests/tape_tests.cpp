@@ -551,6 +551,15 @@ private slots:
         QTRY_VERIFY(!quitDialog->property("visible").toBool());
         QVERIFY(window->isVisible());
 
+        // Ctrl+O asks the same before dropping the edits; "Open anyway" goes on to the portal.
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_VERIFY(quitDialog->property("opened").toBool());
+        QCOMPARE(picker->opened, 0);
+        QMetaObject::invokeMethod(window->findChild<QObject *>("quitAnyway"), "clicked");
+        QCOMPARE(picker->opened, 1);
+        QTRY_VERIFY(!quitDialog->property("visible").toBool());
+        QVERIFY(window->isVisible());
+
         // Ctrl+E picks a format and exports next to the original.
         auto *exportPopup = window->findChild<QObject *>("exportPopup");
         QTest::keyClick(window, Qt::Key_E, Qt::ControlModifier);
@@ -563,7 +572,7 @@ private slots:
         // Ctrl+O asks the portal (once the popup has animated away).
         QTRY_VERIFY(!exportPopup->property("visible").toBool());
         QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
-        QCOMPARE(picker->opened, 1);
+        QCOMPARE(picker->opened, 2);
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

@@ -293,6 +293,9 @@ void Backend::restore(const EditList &edits) {
     const qint64 source = m_edits.toSource(playing() ? m_player.position() : m_position);
     m_edits = edits;
     m_player.setEdits(edits);
+    // A selection being played may no longer exist; play on to the end.
+    if (playing())
+        m_player.reader()->setEnd(-1);
     const qint64 total = edits.length();
     m_selStart = std::min(m_selStart, total);
     m_selEnd = std::min(m_selEnd, total);

@@ -4,6 +4,7 @@
 #include <QAudioFormat>
 #include <QAudioSink>
 #include <QMediaDevices>
+#include <QTimer>
 
 Player::Player(QObject *parent) : QObject(parent) {}
 
@@ -55,10 +56,14 @@ QString Player::play(qint64 from, qint64 end) {
         // A short buffer keeps edits and jumps close to what is heard.
         m_sink->setBufferSize(m_reader->rate() / 10 * m_reader->channels() * int(sizeof(float)));
         connect(m_sink, &QAudioSink::stateChanged, this, [this](QtAudio::State state) {
-            if (state == QtAudio::IdleState && m_playing) {
-                stop();
-                emit finished();
-            }
+            // Idle means the reader ran out; what is still buffered plays out before stopping.
+            if (state == QtAudio::IdleState && m_playing)
+                QTimer::singleShot(150, this, [this] {
+                    if (m_playing && m_sink->state() == QtAudio::IdleState) {
+                        stop();
+                        emit finished();
+                    }
+                });
         });
     }
     m_reader->setEnd(end);
