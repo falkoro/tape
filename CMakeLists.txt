@@ -44,3 +44,7 @@ install(TARGETS tape RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/tape.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/tape.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/tape)
+
+# The command line, run with no display the way an agent runs it.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME cli_tests COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_cli.py $<TARGET_FILE:tape>)

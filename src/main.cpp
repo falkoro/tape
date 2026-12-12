@@ -1,4 +1,4 @@
-// tape — one line on what it does.
+// tape: an audio editor for voice recordings, driven from the keyboard.
 
 #include <QGuiApplication>
 #include <QIcon>
@@ -11,13 +11,25 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "cli.h"
 #include "theme.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
+    QStringList args;
+    for (int i = 1; i < argc; ++i)
+        args << QString::fromLocal8Bit(argv[i]);
+    // QGuiApplication aborts in its constructor without a display, before it
+    // has seen the arguments, so commands run offscreen from the start.
+    const bool command = isCommand(args);
+    if (command)
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+
     QGuiApplication app(argc, argv);
     app.setApplicationName("tape");
     app.setApplicationVersion("0.1.0");
+    if (command)
+        return runCli(args);
 
     // Matches the window to tape.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
