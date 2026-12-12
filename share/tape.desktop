@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tape
+Comment=One line on what it does
+Exec=tape %f
+Icon=tape
+Terminal=false
+Categories=Utility;
+StartupWMClass=tape
