@@ -7,11 +7,22 @@
   "Could not move the export into place as %1.": "Could not move the export into place as %1.",
   "Count": "Count",
   "Count one more": "Count one more",
+  "Not enough free disk space to open “%1”: it needs %2 MB in %3.": "Not enough free disk space to open “%1”: it needs %2 MB in %3.",
   "Nothing is left to export.": "Nothing is left to export.",
   "Quit": "Quit",
   "Show or hide the shortcuts": "Show or hide the shortcuts",
+  "Tape can't read “%1”: it isn't a file you may open.": "Tape can't read “%1”: it isn't a file you may open.",
+  "Tape can't read “%1”: it isn't an audio or video file ffmpeg understands.": "Tape can't read “%1”: it isn't an audio or video file ffmpeg understands.",
+  "Tape could not read its decoded copy of “%1”.": "Tape could not read its decoded copy of “%1”.",
+  "Tape could not write its working copy in %1.": "Tape could not write its working copy in %1.",
   "Tape exports WAV, FLAC, MP3, Opus or M4A, not \"%1\".": "Tape exports WAV, FLAC, MP3, Opus or M4A, not \"%1\".",
   "Tape needs ffmpeg to export. Install it with: omarchy-pkg-add ffmpeg": "Tape needs ffmpeg to export. Install it with: omarchy-pkg-add ffmpeg",
+  "Tape needs ffmpeg to open audio. Install it with: omarchy-pkg-add ffmpeg": "Tape needs ffmpeg to open audio. Install it with: omarchy-pkg-add ffmpeg",
+  "Tape ran out of room writing its working copy of “%1”.": "Tape ran out of room writing its working copy of “%1”.",
+  "ffmpeg could not decode “%1”: %2": "ffmpeg could not decode “%1”: %2",
   "ffmpeg could not export: %1": "ffmpeg could not export: %1",
-  "it stopped without saying why": "it stopped without saying why"
+  "ffmpeg could not start.": "ffmpeg could not start.",
+  "it stopped without saying why": "it stopped without saying why",
+  "“%1” doesn't exist.": "“%1” doesn't exist.",
+  "“%1” has no audio.": "“%1” has no audio."
 }

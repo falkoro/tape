@@ -12,6 +12,7 @@
 #include "editlist.h"
 #include "editreader.h"
 #include "exporter.h"
+#include "media.h"
 
 namespace {
 
@@ -381,6 +382,113 @@ private slots:
         QString result;
         QVERIFY(!exportAndWait(job, "x.wav", EditList(), 48000, "wav", "/tmp/never.wav", false, &result));
         QVERIFY(result.contains("Nothing"));
+    }
+    // Decoding into the cache.
+
+    void probeTone() {
+        QTemporaryDir dir;
+        QVERIFY(generate(dir.filePath("a.wav"), "sine=sample_rate=44100:duration=2", {"-ac", "2"}));
+        const Probe p = probe(dir.filePath("a.wav"));
+        QVERIFY2(p.error.isEmpty(), qPrintable(p.error));
+        QCOMPARE(p.rate, 44100);
+        QCOMPARE(p.channels, 2);
+        QVERIFY(std::abs(p.seconds - 2.0) < 0.01);
+    }
+
+    void decodeToneFramesAndPeaks() {
+        QTemporaryDir dir;
+        QVERIFY(generate(dir.filePath("a.flac"), "aevalsrc=0.5*sin(2*PI*100*t)|0.5*sin(2*PI*100*t):s=44100:d=2"));
+        Media media(dir.filePath("cache"));
+        QSignalSpy ready(&media, &Media::ready);
+        media.open(dir.filePath("a.flac"));
+        QVERIFY(ready.wait(10000));
+        QCOMPARE(media.frames(), 88200);
+        QCOMPARE(media.channels(), 2);
+        QVERIFY(!media.fromCache());
+        QMutexLocker locker(&media.peakLock());
+        QCOMPARE(media.peakMax().size(), (88200 + Media::Block - 1) / Media::Block);
+        const float top = *std::max_element(media.peakMax().begin(), media.peakMax().end());
+        QVERIFY2(std::abs(top - 0.5f) < 0.01f, qPrintable(QString::number(top)));
+        QVERIFY(*std::min_element(media.peakMin().begin(), media.peakMin().end()) < 0);
+        QVERIFY(QFileInfo::exists(dir.filePath("cache")));
+    }
+
+    void decodeVideoAudio() {
+        QTemporaryDir dir;
+        QVERIFY(generate(dir.filePath("v.mp4"), "testsrc=duration=1:size=160x120:rate=10",
+                         {"-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1", "-c:v", "libx264", "-c:a", "aac", "-shortest"}));
+        Media media(dir.filePath("cache"));
+        QSignalSpy ready(&media, &Media::ready), failed(&media, &Media::failed);
+        media.open(dir.filePath("v.mp4"));
+        QVERIFY2(ready.wait(10000), failed.isEmpty() ? "" : qPrintable(failed.first().first().toString()));
+        QVERIFY(std::abs(media.frames() - 48000) < 2048);
+        QCOMPARE(media.rate(), 48000);
+    }
+
+    void noAudioStream() {
+        QTemporaryDir dir;
+        QVERIFY(generate(dir.filePath("v.mp4"), "testsrc=duration=1:size=160x120:rate=10", {"-c:v", "libx264"}));
+        Media media(dir.filePath("cache"));
+        QSignalSpy failed(&media, &Media::failed);
+        media.open(dir.filePath("v.mp4"));
+        QVERIFY(failed.wait(10000));
+        QCOMPARE(failed.first().first().toString(), QString("“v.mp4” has no audio."));
+    }
+
+    void unreadableFile() {
+        QTemporaryDir dir;
+        QFile junk(dir.filePath("junk.mp3"));
+        QVERIFY(junk.open(QIODevice::WriteOnly));
+        junk.write(QByteArray(4096, '\x7f'));
+        junk.close();
+        Media media(dir.filePath("cache"));
+        QSignalSpy failed(&media, &Media::failed);
+        media.open(junk.fileName());
+        QVERIFY(failed.wait(10000));
+        QVERIFY2(failed.first().first().toString().contains("can't read"), qPrintable(failed.first().first().toString()));
+        media.open(dir.filePath("missing.wav"));
+        QVERIFY(failed.wait(10000));
+        QVERIFY(failed.last().first().toString().contains("doesn't exist"));
+    }
+
+    void missingFfmpeg() {
+        QTemporaryDir dir;
+        const QByteArray path = qgetenv("PATH");
+        qputenv("PATH", dir.path().toUtf8());
+        const QString missing = ffmpegMissing();
+        const Probe p = probe(QCoreApplication::applicationFilePath());
+        qputenv("PATH", path);
+        QVERIFY(missing.contains("needs ffmpeg"));
+        QCOMPARE(p.error, missing);
+    }
+
+    void cacheReused() {
+        QTemporaryDir dir;
+        QVERIFY(generate(dir.filePath("a.wav"), "sine=duration=1"));
+        for (bool second : {false, true}) {
+            Media media(dir.filePath("cache"));
+            QSignalSpy ready(&media, &Media::ready), peaks(&media, &Media::peaksChanged);
+            media.open(dir.filePath("a.wav"));
+            QVERIFY(ready.wait(10000));
+            QCOMPARE(media.fromCache(), second);
+            QCOMPARE(media.frames(), 44100);
+            QTRY_VERIFY(!peaks.isEmpty());
+            QMutexLocker locker(&media.peakLock());
+            QTRY_COMPARE(media.peakMax().size(), (44100 + Media::Block - 1) / Media::Block);
+        }
+    }
+
+    void cacheKeepsFive() {
+        QTemporaryDir dir;
+        for (int i = 0; i < 7; ++i) {
+            const QString file = dir.filePath(QString("t%1.wav").arg(i));
+            QVERIFY(generate(file, QString("sine=frequency=%1:duration=0.1").arg(200 + i)));
+            Media media(dir.filePath("cache"));
+            QSignalSpy ready(&media, &Media::ready);
+            media.open(file);
+            QVERIFY(ready.wait(10000));
+        }
+        QCOMPARE(QDir(dir.filePath("cache")).entryList(QDir::Dirs | QDir::NoDotAndDotDot).size(), Media::KeepFiles);
     }
 };
 
