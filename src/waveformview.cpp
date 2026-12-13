@@ -57,13 +57,25 @@ void WaveformView::paint(QPainter *painter) {
             painter->fillRect(QRectF(a, 0, std::max(1.0, b - a), h), m_selection);
     }
 
-    // Marked pauses: a band behind the wave, with a bar along the bottom.
+    // Marked pauses: diagonal hatching with a bar along the bottom, so they
+    // never read as a selection (a flat fill), whatever the accent colour.
     for (const auto &[from, to] : m_backend->pauseMarks()) {
         const double a = std::max(0.0, x(from)), b = std::min(w, x(to));
-        if (b > a) {
-            painter->fillRect(QRectF(a, 0, std::max(1.0, b - a), h), m_pause);
-            painter->fillRect(QRectF(a, h - 4, std::max(1.0, b - a), 4), m_pause.darker(80));
-        }
+        if (b <= a)
+            continue;
+        const QRectF band(a, 0, std::max(1.0, b - a), h);
+        painter->save();
+        painter->setClipRect(band);
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(QPen(m_pause, 1.5));
+        // Lines run up to the right; they start at the same 10 px grid in
+        // every mark, so scrolling and neighbouring marks keep one pattern.
+        for (double at = std::floor((a - h) / 10) * 10; at < b; at += 10)
+            painter->drawLine(QPointF(at, h), QPointF(at + h, 0));
+        painter->restore();
+        QColor bar = m_pause;
+        bar.setAlphaF(std::min(1.0, bar.alphaF() * 2.5));
+        painter->fillRect(QRectF(a, h - 4, band.width(), 4), bar);
     }
 
     // Each pixel column shows the smallest and largest sample of the output

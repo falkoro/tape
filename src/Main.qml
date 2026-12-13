@@ -220,7 +220,7 @@ ApplicationWindow {
                     selectionColor: Qt.alpha(theme.accent, 0.22)
                     playheadColor: theme.foreground
                     rulerColor: win.mutedColor
-                    pauseColor: Qt.alpha(theme.colors.blue, 0.22)
+                    pauseColor: Qt.alpha(theme.foreground, 0.3)
 
                     // Click to place the playhead, drag to select, scroll to zoom.
                     MouseArea {
