@@ -257,12 +257,24 @@ void Media::startClean() {
 void Media::findPauses(double longerThan, bool clean) {
     if (!m_data)
         return;
-    const int generation = m_generation;
-    const QStringList input = cacheInput(clean && m_cleanData ? m_cleanFile.fileName() : m_file.fileName(), m_rate, m_channels);
+    const int generation = m_generation, rate = m_rate, channels = m_channels;
+    const QString file = clean && m_cleanData ? m_cleanFile.fileName() : m_file.fileName();
+    // The worker maps the file itself: the window may close its own mapping
+    // at any time without waiting.
     spawn([=, this](const std::atomic<bool> &cancel) {
-        const QVector<Pause> pauses = detectPauses(input, longerThan, &cancel);
-        if (!cancel)
-            post(generation, [this, pauses] { emit pausesFound(pauses); });
+        QFile in(file);
+        const uchar *bytes = in.open(QIODevice::ReadOnly) ? in.map(0, in.size()) : nullptr;
+        if (!bytes)
+            return post(generation, [this] { emit pausesFound({}); });
+        const float *data = reinterpret_cast<const float *>(bytes);
+        const qint64 frames = in.size() / (qint64(sizeof(float)) * channels), step = 1 << 16;
+        PauseFinder finder(rate, channels);
+        for (qint64 at = 0; at < frames && !cancel; at += step)
+            finder.add(data + at * channels, std::min(step, frames - at));
+        if (cancel)
+            return;
+        const QVector<Pause> pauses = finder.pauses(longerThan);
+        post(generation, [this, pauses] { emit pausesFound(pauses); });
     });
 }
 
@@ -321,8 +333,7 @@ void Media::work(const QString &path, int generation, const std::atomic<bool> &c
             return fail(tr("Not enough free disk space to open “%1”: it needs %2 MB in %3.")
                             .arg(name).arg(needed / 1000000 + 1).arg(m_cacheRoot));
         }
-        ffmpeg.start("ffmpeg", {"-nostdin", "-hide_banner", "-loglevel", "error", "-i", path, "-map", "0:a:0",
-                                "-vn", "-f", "f32le", "-acodec", "pcm_f32le", "-"});
+        ffmpeg.start("ffmpeg", decodeArgs(path));
         if (!ffmpeg.waitForStarted())
             return fail(ffmpegMissing().isEmpty() ? tr("ffmpeg could not start.") : ffmpegMissing());
     }

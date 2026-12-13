@@ -10,6 +10,7 @@
 #include <memory>
 
 #include "ffmpeg.h"
+#include "pauses.h"
 
 // What ffprobe says about a file's first audio stream.
 struct Probe {

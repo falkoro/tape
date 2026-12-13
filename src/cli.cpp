@@ -195,7 +195,7 @@ int pausesCommand(const QStringList &args) {
     if (!p.error.isEmpty())
         return fail(p.error);
     QString error;
-    const QVector<Pause> pauses = detectPauses(fileInput(input), longerThan, nullptr, &error);
+    const QVector<Pause> pauses = pausesInFile(input, p.rate, p.channels, longerThan, &error);
     if (!error.isEmpty())
         return fail(QString("ffmpeg could not read “%1”: %2").arg(QFileInfo(input).fileName(), error));
     QJsonArray list;

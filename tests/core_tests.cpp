@@ -9,6 +9,7 @@
 #include <QElapsedTimer>
 #include <QSignalSpy>
 #include <QtTest>
+#include <random>
 #include <cmath>
 
 #include "editlist.h"
@@ -16,6 +17,7 @@
 #include "exporter.h"
 #include "ffmpeg.h"
 #include "media.h"
+#include "pauses.h"
 
 namespace {
 
@@ -581,11 +583,97 @@ private slots:
         // Tone 2 s, quiet 1.6 s, tone 2 s, quiet 0.6 s (too short), tone 2 s.
         QVERIFY(generate(source, "aevalsrc='0.4*sin(2*PI*220*t)*not(between(t,2,3.6))*not(between(t,5.6,6.2))+0.001*random(0)'"
                                  ":s=48000:d=8.2"));
-        const QVector<Pause> pauses = detectPauses(fileInput(source), 1.0);
+        const QVector<Pause> pauses = pausesInFile(source, 48000, 1, 1.0, nullptr);
         QCOMPARE(pauses.size(), 1);
         QVERIFY(std::abs(pauses[0].start - 2.0) < 0.05);
         QVERIFY(std::abs(pauses[0].end - 3.6) < 0.05);
-        QCOMPARE(detectPauses(fileInput(source), 0.5).size(), 2);
+        QCOMPARE(pausesInFile(source, 48000, 1, 0.5, nullptr).size(), 2);
+    }
+
+    // Speech-like sound with three pauses over 1 s and a 0.6 s gap, under
+    // white or pink noise at an exact RMS, ten seeds each. Every pause is
+    // found with its edges within 50 ms, nothing else is, and the window's
+    // finder (fed the samples) and `tape pauses` (decoding the file) agree.
+    void pausesFoundUnderHiss() {
+        QTemporaryDir dir;
+        const int rate = 48000;
+        const double length = 15;
+        const QVector<Pause> truth{{2.5, 4.0}, {7.0, 9.2}, {11.0, 12.3}};
+        auto talking = [&](double t) {
+            for (const Pause &p : truth)
+                if (t >= p.start && t < p.end)
+                    return false;
+            return !(t >= 13.0 && t < 13.6);
+        };
+        const qint64 frames = qint64(length * rate);
+        int worst = 0;
+        double worstEdge = 0;
+        for (const char *colour : {"white", "pink"}) {
+            for (double noiseDb : {-60.0, -50.0, -45.0}) {
+                for (int seed = 1; seed <= 10; ++seed) {
+                    std::mt19937 random(seed);
+                    std::normal_distribution<double> gauss;
+                    QVector<double> noise(frames);
+                    double b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, energy = 0;
+                    for (qint64 i = 0; i < frames; ++i) {
+                        const double w = gauss(random);
+                        if (QByteArray(colour) == "pink") { // Paul Kellet's pink filter
+                            b0 = 0.99886 * b0 + w * 0.0555179; b1 = 0.99332 * b1 + w * 0.0750759;
+                            b2 = 0.96900 * b2 + w * 0.1538520; b3 = 0.86650 * b3 + w * 0.3104856;
+                            b4 = 0.55000 * b4 + w * 0.5329522; b5 = -0.7616 * b5 - w * 0.0168980;
+                            noise[i] = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
+                            b6 = w * 0.115926;
+                        } else {
+                            noise[i] = w;
+                        }
+                        energy += noise[i] * noise[i];
+                    }
+                    const double scale = std::pow(10, noiseDb / 20) / std::sqrt(energy / frames);
+                    QVector<float> mono(frames);
+                    for (qint64 i = 0; i < frames; ++i) {
+                        const double t = double(i) / rate, f = 140 + 20 * std::sin(2 * M_PI * 0.7 * t);
+                        const double voice = talking(t) ? 0.3 * (0.3 + 0.7 * std::pow(std::sin(M_PI * 3.1 * t), 2))
+                                                              * (0.6 * std::sin(2 * M_PI * f * t) + 0.3 * std::sin(4 * M_PI * f * t)
+                                                                 + 0.1 * std::sin(6 * M_PI * 150 * t))
+                                                        : 0.0;
+                        mono[i] = float(voice + noise[i] * scale);
+                    }
+                    PauseFinder finder(rate, 1);
+                    finder.add(mono.constData(), frames);
+                    const QVector<Pause> found = finder.pauses(1.0);
+                    const QString name = QString("%1 noise at %2 dB, seed %3").arg(colour).arg(noiseDb).arg(seed);
+                    QString got;
+                    for (const Pause &p : found)
+                        got += QString(" %1–%2").arg(p.start, 0, 'f', 2).arg(p.end, 0, 'f', 2);
+                    QVERIFY2(found.size() == truth.size(), qPrintable(name + ":" + got));
+                    for (int k = 0; k < truth.size(); ++k) {
+                        const double edge = std::max(std::abs(found[k].start - truth[k].start), std::abs(found[k].end - truth[k].end));
+                        worstEdge = std::max(worstEdge, edge);
+                        QVERIFY2(edge <= 0.05, qPrintable(name + ":" + got));
+                    }
+                    // The same file through ffmpeg, as `tape pauses` reads it.
+                    if (seed <= 3) {
+                        const QString raw = dir.filePath("noisy.f32"), wav = dir.filePath("noisy.wav");
+                        QFile out(raw);
+                        QVERIFY(out.open(QIODevice::WriteOnly));
+                        out.write(reinterpret_cast<const char *>(mono.constData()), frames * 4);
+                        out.close();
+                        QProcess ffmpeg;
+                        ffmpeg.start("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "1",
+                                                "-i", raw, "-c:a", "pcm_f32le", wav});
+                        QVERIFY(ffmpeg.waitForFinished(30000) && ffmpeg.exitCode() == 0);
+                        QString error;
+                        const QVector<Pause> cli = pausesInFile(wav, rate, 1, 1.0, &error);
+                        QVERIFY2(error.isEmpty(), qPrintable(error));
+                        QCOMPARE(cli.size(), found.size());
+                        for (int k = 0; k < cli.size(); ++k)
+                            QVERIFY(cli[k].start == found[k].start && cli[k].end == found[k].end);
+                    }
+                    ++worst;
+                }
+            }
+        }
+        qInfo("%d noisy files: every pause found, edges at most %.0f ms off", worst, worstEdge * 1000);
     }
 
     // A file on a stalled disk: ffprobe hangs, and the window must not wait.

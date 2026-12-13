@@ -10,6 +10,11 @@ QStringList fileInput(const QString &path) {
     return {"-i", path};
 }
 
+QStringList decodeArgs(const QString &path) {
+    return {"-nostdin", "-hide_banner", "-loglevel", "error", "-i", path, "-map", "0:a:0",
+            "-vn", "-f", "f32le", "-acodec", "pcm_f32le", "-"};
+}
+
 QStringList cacheInput(const QString &path, int rate, int channels) {
     return {"-f", "f32le", "-ar", QString::number(rate), "-ac", QString::number(channels), "-i", path};
 }
@@ -94,32 +99,3 @@ QJsonObject loudnormJson(const QByteArray &errors) {
     return open >= 0 && close > open ? QJsonDocument::fromJson(errors.mid(open, close - open + 1)).object() : QJsonObject();
 }
 
-QVector<Pause> detectPauses(const QStringList &input, double longerThan, const std::atomic<bool> *cancel, QString *error) {
-    const double floor = noiseFloorDb(input, cancel);
-    const double threshold = std::clamp(floor + 12, -70.0, -20.0);
-    QByteArray errors;
-    const int code = runFfmpeg(input + QStringList{"-map", "0:a:0", "-af",
-                                                   QStringLiteral("silencedetect=noise=%1dB:d=%2")
-                                                       .arg(threshold, 0, 'f', 1)
-                                                       .arg(longerThan, 0, 'f', 3),
-                                                   "-f", "null", "-"},
-                               &errors, {}, cancel);
-    QVector<Pause> pauses;
-    if (code != 0) {
-        if (error)
-            *error = QString::fromUtf8(errors).trimmed().section('\n', -1);
-        return pauses;
-    }
-    static const QRegularExpression mark("silence_(start|end): (-?[0-9.e+-]+)");
-    for (auto it = mark.globalMatch(QString::fromUtf8(errors)); it.hasNext();) {
-        const auto m = it.next();
-        if (m.captured(1) == "start")
-            pauses.append({std::max(0.0, m.captured(2).toDouble()), -1});
-        else if (!pauses.isEmpty() && pauses.last().end < 0)
-            pauses.last().end = m.captured(2).toDouble();
-    }
-    // A pause running to the end of the file has no end line, and isn't one to shorten.
-    if (!pauses.isEmpty() && pauses.last().end < 0)
-        pauses.removeLast();
-    return pauses;
-}

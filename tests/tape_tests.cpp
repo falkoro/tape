@@ -746,7 +746,8 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(backend.ready(), 30000);
         auto rss = [] {
             QFile status("/proc/self/status");
-            status.open(QIODevice::ReadOnly);
+            if (!status.open(QIODevice::ReadOnly))
+                return qint64(0);
             const QString text = QString::fromUtf8(status.readAll());
             return text.section("VmRSS:", 1).trimmed().section(' ', 0, 0).toLongLong() / 1024;
         };
