@@ -6,12 +6,15 @@
 #include <QJsonDocument>
 #include <QProcess>
 #include <QTemporaryDir>
+#include <QElapsedTimer>
+#include <QSignalSpy>
 #include <QtTest>
 #include <cmath>
 
 #include "editlist.h"
 #include "editreader.h"
 #include "exporter.h"
+#include "ffmpeg.h"
 #include "media.h"
 
 namespace {
@@ -59,6 +62,48 @@ bool exportAndWait(Export &job, const QString &input, const EditList &edits, int
     if (job.running())
         loop.exec();
     return ok;
+}
+
+// Voice-like test audio: a 140 Hz buzz with harmonics in syllable-like bursts,
+// with pauses where gate(t) is false, and a steady white noise floor under it.
+const char *speechLike =
+    "aevalsrc='(0.35*sin(2*PI*(140+20*sin(2*PI*0.7*t))*t)+0.2*sin(4*PI*(140+20*sin(2*PI*0.7*t))*t)"
+    "+0.1*sin(6*PI*150*t))*pow(max(0,sin(2*PI*3.1*t)),2)*gt(sin(2*PI*0.23*t)+0.3*sin(2*PI*0.71*t),-0.4)'"
+    ":s=48000:d=30";
+bool speaking(double t) {
+    return std::sin(2 * M_PI * 0.23 * t) + 0.3 * std::sin(2 * M_PI * 0.71 * t) > -0.4;
+}
+bool generateNoisySpeech(const QString &path) {
+    QProcess ffmpeg;
+    ffmpeg.start("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", speechLike, "-f", "lavfi", "-i",
+                            "anoisesrc=c=white:a=0.01:d=30:r=48000:seed=7", "-filter_complex",
+                            "[0][1]amix=inputs=2:normalize=0", "-ac", "1", path});
+    return ffmpeg.waitForFinished(60000) && ffmpeg.exitCode() == 0;
+}
+// Mean level (dB) of the 100 ms windows lying wholly in pauses, or wholly in speech.
+double level(const float *mono, qint64 frames, bool inSpeech) {
+    double sum = 0;
+    int windows = 0;
+    for (qint64 at = 48000; at + 4800 <= frames; at += 4800) {
+        bool whole = true;
+        for (int d = -20; d <= 30 && whole; d += 5)
+            whole = speaking(at / 48000.0 + d / 100.0) == inSpeech;
+        if (!whole)
+            continue;
+        double energy = 0;
+        for (qint64 i = at; i < at + 4800; ++i)
+            energy += double(mono[i]) * mono[i];
+        sum += 10 * std::log10(energy / 4800 + 1e-24);
+        ++windows;
+    }
+    return windows ? sum / windows : 0;
+}
+// Integrated loudness (LUFS) and true peak (dBTP) of a file, from loudnorm's measuring pass.
+QPair<double, double> loudness(const QString &path) {
+    QByteArray errors;
+    runFfmpeg({"-i", path, "-af", "loudnorm=print_format=json", "-f", "null", "-"}, &errors);
+    const QJsonObject json = loudnormJson(errors);
+    return {json["input_i"].toString().toDouble(), json["input_tp"].toString().toDouble()};
 }
 
 } // namespace
@@ -277,17 +322,22 @@ private slots:
 
     void graphSingleStretch() {
         QCOMPARE(filterGraph(EditList::whole(48000), 48000),
-                 QString("[0:a:0]atrim=start_sample=0:end_sample=48000,asetpts=PTS-STARTPTS,volume=0.000000dB[out]"));
+                 QString("[0:a:0]anull[c0];[c0]asegment=samples=48000[p0_0][p0_1];"
+                         "[p0_0]asetpts=PTS-STARTPTS,volume=0.000000dB[out];[p0_1]anullsink"));
     }
 
     void graphCutHasCrossfade() {
         EditList list = EditList::whole(48000);
         list.cut(10000, 20000);
         list.silence(0, 1000);
+        // Even stretches from copy 0, odd from copy 1, each piece widened by its crossfades.
         QCOMPARE(filterGraph(list, 48000),
-                 QString("[0:a:0]atrim=start_sample=0:end_sample=1240,asetpts=PTS-STARTPTS,volume=0[s0];"
-                         "[0:a:0]atrim=start_sample=760:end_sample=10240,asetpts=PTS-STARTPTS,volume=0.000000dB[s1];"
-                         "[0:a:0]atrim=start_sample=19760:end_sample=48000,asetpts=PTS-STARTPTS,volume=0.000000dB[s2];"
+                 QString("[0:a:0]asplit=2[c0][c1];"
+                         "[c0]asegment=samples=1240|19760|48000[p0_0][p0_1][p0_2][p0_3];"
+                         "[p0_0]asetpts=PTS-STARTPTS,volume=0[s0];[p0_1]anullsink;"
+                         "[p0_2]asetpts=PTS-STARTPTS,volume=0.000000dB[s2];[p0_3]anullsink;"
+                         "[c1]asegment=samples=760|10240[p1_0][p1_1][p1_2];"
+                         "[p1_0]anullsink;[p1_1]asetpts=PTS-STARTPTS,volume=0.000000dB[s1];[p1_2]anullsink;"
                          "[s0][s1]acrossfade=ns=480:c1=tri:c2=tri[j1];"
                          "[j1][s2]acrossfade=ns=480:c1=tri:c2=tri[out]"));
     }
@@ -384,6 +434,185 @@ private slots:
         QVERIFY(result.contains("Nothing"));
     }
     // Decoding into the cache.
+
+    // Fades.
+
+    void fadeInFirstHalfOutSecond() {
+        EditList list = EditList::whole(48000);
+        QVERIFY(list.fadesIn(0, 12000));
+        list.fade(0, 12000);
+        QCOMPARE(list.stretches.size(), 2);
+        QCOMPARE(list.stretches[0].fadeFrom, 0.0);
+        QCOMPARE(list.stretches[0].fadeTo, 1.0);
+        QVERIFY(!list.stretches[1].faded());
+        QVERIFY(!list.fadesIn(36000, 48000));
+        list.fade(36000, 48000);
+        QCOMPARE(list.stretches.size(), 3);
+        QCOMPARE(list.stretches[2].fadeFrom, 1.0);
+        QCOMPARE(list.stretches[2].fadeTo, 0.0);
+        // A cut inside a fade keeps both halves on the same line.
+        list.cut(3000, 6000);
+        QCOMPARE(list.stretches[0].fadeTo, 0.25);
+        QCOMPARE(list.stretches[1].fadeFrom, 0.5);
+        QCOMPARE(list.stretches[1].fadeTo, 1.0);
+        // Fades and clean voice survive the JSON the window keeps.
+        list.clean = true;
+        QString error;
+        const auto back = EditList::fromJson(list.toJson(48000), 48000, 48000, &error);
+        QVERIFY2(back, qPrintable(error));
+        QCOMPARE(*back, list);
+    }
+
+    void fadeSpanningACut() {
+        EditList list = EditList::whole(48000);
+        list.cut(10000, 20000); // output 0..38000, join at 10000
+        list.fade(5000, 15000);  // in: 0 at 5000, 1 at 15000
+        QCOMPARE(list.stretches.size(), 4);
+        QCOMPARE(list.stretches[1].fadeFrom, 0.0);
+        QCOMPARE(list.stretches[1].fadeTo, 0.5);
+        QCOMPARE(list.stretches[2].fadeFrom, 0.5);
+        QCOMPARE(list.stretches[2].fadeTo, 1.0);
+    }
+
+    void readerFadeOnDc() {
+        QVector<float> dc(48000, 0.8f);
+        EditList list = EditList::whole(48000);
+        list.fade(0, 4800);
+        EditReader reader(dc.constData(), 48000, 1, 48000);
+        reader.setEdits(list);
+        const QVector<float> out = readAll(reader, 1000);
+        QCOMPARE(out.size(), 48000);
+        QCOMPARE(out[0], 0.0f);
+        QVERIFY(std::abs(out[2400] - 0.4f) < 1e-3);
+        QVERIFY(std::abs(out[4799] - 0.8f) < 1e-3);
+        QCOMPARE(out[10000], 0.8f);
+        for (int i = 1; i < 4800; ++i)
+            QVERIFY(out[i] >= out[i - 1]);
+    }
+
+    void exportFadeMatchesReader() {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("tone.wav");
+        QVERIFY(generate(source, "sine=frequency=440:sample_rate=48000:duration=2", {"-c:a", "pcm_f32le"}));
+        const QVector<float> input = decode(source);
+        EditList list = EditList::whole(96000);
+        list.fade(0, 24000);
+        list.cut(30000, 40000);
+        list.fade(70000, 86000);
+        QString error;
+        const QString result = runExport({source, list, 48000, "wav", dir.filePath("out.wav")}, {}, nullptr, &error);
+        QVERIFY2(!result.isEmpty(), qPrintable(error));
+        const QVector<float> exported = decode(result);
+        QCOMPARE(exported.size(), list.length());
+        EditReader reader(input.constData(), 96000, 1, 48000);
+        reader.setEdits(list);
+        const QVector<float> played = readAll(reader, 4096);
+        float worst = 0;
+        for (int i = 0; i < played.size(); ++i)
+            worst = std::max(worst, std::abs(played[i] - exported[i]));
+        QVERIFY2(worst < 0.01f, qPrintable(QString::number(worst)));
+    }
+
+    // 2,000 cuts: the graph is longer than one command-line argument may be.
+    void exportLongEditList() {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("long.wav");
+        QVERIFY(generate(source, "sine=frequency=220:sample_rate=48000:duration=600"));
+        EditList list;
+        for (int i = 0; i < 2000; ++i)
+            list.stretches.append({i * 14400, i * 14400 + 9600});
+        QVERIFY(filterGraph(list, 48000).size() > 131072);
+        QElapsedTimer timer;
+        timer.start();
+        QString error;
+        const QString result = runExport({source, list, 48000, "wav", dir.filePath("out.wav")}, {}, nullptr, &error);
+        QVERIFY2(!result.isEmpty(), qPrintable(error));
+        qInfo("2,000 stretches (400 s of output) exported in %lld ms", timer.elapsed());
+        QCOMPARE(decode(result).size(), list.length());
+    }
+
+    // Clean voice and pauses, on generated voice-like audio with noise.
+
+    void cleanLowersTheNoiseFloor() {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("noisy.wav");
+        QVERIFY(generateNoisySpeech(source));
+        Media media(dir.filePath("cache"));
+        QSignalSpy ready(&media, &Media::ready), cleaned(&media, &Media::cleanReady), failed(&media, &Media::cleanFailed);
+        media.open(source);
+        QVERIFY(ready.wait(30000));
+        media.startClean();
+        QVERIFY(media.cleaning());
+        QVERIFY2(cleaned.wait(60000), failed.isEmpty() ? "timeout" : qPrintable(failed.first().first().toString()));
+        // The cleaned copy lines up with the raw one, frame for frame.
+        QCOMPARE(QFileInfo(media.folder() + "/clean.f32").size(), media.frames() * 4);
+        const double rawGap = level(media.data(), media.frames(), false), rawSpeech = level(media.data(), media.frames(), true);
+        const double gap = level(media.cleanData(), media.frames(), false), speech = level(media.cleanData(), media.frames(), true);
+        qInfo("raw: pauses %.1f dB, speech %.1f dB; clean: pauses %.1f dB, speech %.1f dB; noise %.1f dB further under the voice",
+              rawGap, rawSpeech, gap, speech, (speech - gap) - (rawSpeech - rawGap));
+        QVERIFY((speech - gap) - (rawSpeech - rawGap) >= 10);
+        // Loudness brings the voice up, so the floor drops less in absolute terms, but still drops.
+        QVERIFY(gap < rawGap - 3);
+    }
+
+    void cleanExportMeetsLoudness() {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("noisy.wav");
+        QVERIFY(generateNoisySpeech(source));
+        EditList list = EditList::whole(30 * 48000);
+        list.cut(48000, 96000);
+        list.clean = true;
+        QString error;
+        QVector<double> steps;
+        const QString result = runExport({source, list, 48000, "flac", dir.filePath("clean.flac")},
+                                         [&](double f) { steps << f; }, nullptr, &error);
+        QVERIFY2(!result.isEmpty(), qPrintable(error));
+        QCOMPARE(probeSeconds(result), 29.0);
+        const auto [lufs, peak] = loudness(result);
+        qInfo("clean export: %.2f LUFS, true peak %.2f dBTP", lufs, peak);
+        QVERIFY(std::abs(lufs + 16) <= 1);
+        QVERIFY(peak <= -1.5);
+        QVERIFY(!steps.isEmpty() && steps.last() == 1.0);
+    }
+
+    void pausesFoundOnGeneratedAudio() {
+        QTemporaryDir dir;
+        const QString source = dir.filePath("gaps.wav");
+        // Tone 2 s, quiet 1.6 s, tone 2 s, quiet 0.6 s (too short), tone 2 s.
+        QVERIFY(generate(source, "aevalsrc='0.4*sin(2*PI*220*t)*not(between(t,2,3.6))*not(between(t,5.6,6.2))+0.001*random(0)'"
+                                 ":s=48000:d=8.2"));
+        const QVector<Pause> pauses = detectPauses(fileInput(source), 1.0);
+        QCOMPARE(pauses.size(), 1);
+        QVERIFY(std::abs(pauses[0].start - 2.0) < 0.05);
+        QVERIFY(std::abs(pauses[0].end - 3.6) < 0.05);
+        QCOMPARE(detectPauses(fileInput(source), 0.5).size(), 2);
+    }
+
+    // A file on a stalled disk: ffprobe hangs, and the window must not wait.
+    void openNeverWaitsForASlowProbe() {
+        QTemporaryDir dir;
+        QFile fake(dir.filePath("ffprobe"));
+        QVERIFY(fake.open(QIODevice::WriteOnly));
+        fake.write("#!/bin/sh\nexec sleep 20\n");
+        fake.close();
+        fake.setPermissions(QFileDevice::ExeOwner | QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        const QByteArray path = qgetenv("PATH");
+        qputenv("PATH", dir.path().toUtf8() + ':' + path);
+        const QString source = dir.filePath("tone.wav");
+        QVERIFY(generate(source, "sine=d=1"));
+        {
+            Media media(dir.filePath("cache"));
+            media.open(source);
+            QTest::qWait(300); // ffprobe is running now
+            QElapsedTimer timer;
+            timer.start();
+            media.open(source);
+            media.close();
+            QVERIFY2(timer.elapsed() < 50, qPrintable(QString::number(timer.elapsed())));
+            timer.restart();
+        }
+        qputenv("PATH", path);
+    }
 
     void probeTone() {
         QTemporaryDir dir;

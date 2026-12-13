@@ -9,6 +9,13 @@ float Stretch::gain() const {
     return mute ? 0.0f : float(std::pow(10.0, gainDb / 20.0));
 }
 
+float Stretch::envelope(qint64 source) const {
+    if (!faded() || length() <= 0)
+        return 1.0f;
+    const double x = std::clamp(double(source - start) / double(length()), 0.0, 1.0);
+    return float(fadeFrom + (fadeTo - fadeFrom) * x);
+}
+
 EditList EditList::whole(qint64 frames) {
     EditList list;
     if (frames > 0)
@@ -45,6 +52,9 @@ int EditList::split(qint64 output) {
         if (output < at + length) {
             Stretch tail = stretches[i];
             tail.start += output - at;
+            // The fade goes on through the split: both halves meet at the same level.
+            const double middle = tail.fadeFrom + (tail.fadeTo - tail.fadeFrom) * double(output - at) / double(length);
+            tail.fadeFrom = stretches[i].fadeTo = middle;
             stretches[i].end = tail.start;
             stretches.insert(i + 1, tail);
             return i + 1;
@@ -60,7 +70,8 @@ void EditList::merge() {
     for (int i = int(stretches.size()) - 1; i > 0; --i) {
         Stretch &prev = stretches[i - 1];
         const Stretch &next = stretches[i];
-        if (prev.end == next.start && prev.mute == next.mute && std::abs(prev.gainDb - next.gainDb) < 1e-9) {
+        if (prev.end == next.start && prev.mute == next.mute && std::abs(prev.gainDb - next.gainDb) < 1e-9
+            && !prev.faded() && !next.faded()) {
             prev.end = next.end;
             stretches.removeAt(i);
         }
@@ -95,6 +106,21 @@ void EditList::changeGain(qint64 a, qint64 b, double db) {
     const int first = split(a), last = split(b);
     for (int i = first; i < last; ++i)
         stretches[i].gainDb += db;
+    merge();
+}
+
+void EditList::fade(qint64 a, qint64 b) {
+    if (a >= b)
+        return;
+    const bool in = fadesIn(a, b);
+    auto level = [&](qint64 t) { return in ? double(t - a) / double(b - a) : double(b - t) / double(b - a); };
+    const int first = split(a), last = split(b);
+    qint64 at = a;
+    for (int i = first; i < last; ++i) {
+        stretches[i].fadeFrom *= level(at);
+        at += stretches[i].length();
+        stretches[i].fadeTo *= level(at);
+    }
     merge();
 }
 
@@ -136,12 +162,15 @@ qint64 EditList::fadeFrames(int index, int rate) const {
 
 QJsonObject EditList::toJson(int rate) const {
     QJsonArray list;
-    for (const Stretch &s : stretches)
-        list.append(QJsonObject{{"start", double(s.start) / rate},
-                                {"end", double(s.end) / rate},
-                                {"gain_db", s.gainDb},
-                                {"mute", s.mute}});
-    return {{"version", 1}, {"stretches", list}};
+    for (const Stretch &s : stretches) {
+        QJsonObject o{{"start", double(s.start) / rate}, {"end", double(s.end) / rate}, {"gain_db", s.gainDb}, {"mute", s.mute}};
+        if (s.faded()) {
+            o["fade_from"] = s.fadeFrom;
+            o["fade_to"] = s.fadeTo;
+        }
+        list.append(o);
+    }
+    return {{"version", 1}, {"clean", clean}, {"stretches", list}};
 }
 
 std::optional<EditList> EditList::fromJson(const QJsonObject &json, int rate, qint64 frames, QString *error) {
@@ -153,6 +182,7 @@ std::optional<EditList> EditList::fromJson(const QJsonObject &json, int rate, qi
     if (json.value("version").toInt() != 1 || !json.value("stretches").isArray())
         return fail(QCoreApplication::translate("EditList", "The edit list needs \"version\": 1 and a \"stretches\" list."));
     EditList list;
+    list.clean = json.value("clean").toBool(false);
     qint64 previousEnd = 0;
     for (const QJsonValue &value : json.value("stretches").toArray()) {
         const QJsonObject o = value.toObject();
@@ -161,6 +191,8 @@ std::optional<EditList> EditList::fromJson(const QJsonObject &json, int rate, qi
         s.end = std::llround(o.value("end").toDouble(-1) * rate);
         s.gainDb = o.value("gain_db").toDouble(0);
         s.mute = o.value("mute").toBool(false);
+        s.fadeFrom = std::clamp(o.value("fade_from").toDouble(1), 0.0, 1.0);
+        s.fadeTo = std::clamp(o.value("fade_to").toDouble(1), 0.0, 1.0);
         if (s.start < previousEnd || s.end <= s.start || s.end > frames)
             return fail(QCoreApplication::translate("EditList", "Each stretch needs a start before its end, inside the file, after the stretch before it."));
         previousEnd = s.end;

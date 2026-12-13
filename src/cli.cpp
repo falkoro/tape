@@ -4,6 +4,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
@@ -12,6 +13,8 @@
 
 #include "editlist.h"
 #include "exporter.h"
+#include "ffmpeg.h"
+#include <QRegularExpression>
 #include "media.h"
 
 namespace {
@@ -20,6 +23,11 @@ const char *usage =
     "Usage:\n"
     "  tape [open] [file]                          Open the window\n"
     "  tape info <file> [--json]                   Duration, rate, channels, loudness and peak\n"
+    "  tape clean <in> -o <out> [--loudness -16] [--json]\n"
+    "                                              Clean voice on the whole file: noise reduction,\n"
+    "                                              low cut, loudness (true peak under -1.5 dBTP)\n"
+    "  tape pauses <in> [--longer-than 1.0] [--json]\n"
+    "                                              List the pauses longer than this many seconds\n"
     "  tape export <in> --edits <edits.json> -o <out> [--json]\n"
     "                                              Apply an edit list; the format follows <out>'s\n"
     "                                              extension (wav, flac, mp3, opus, m4a)\n"
@@ -84,18 +92,59 @@ int info(const QStringList &args) {
     return 0;
 }
 
-int exportCommand(const QStringList &args) {
-    const QString input = args.value(1), editsPath = option(args, "--edits"), output = option(args, "-o");
-    if (input.isEmpty() || input.startsWith('-') || editsPath.isEmpty() || output.isEmpty())
-        return fail("export needs <in>, --edits <edits.json> and -o <out>.");
-    const QString format = formatForPath(output);
-    if (format.isEmpty())
+// The exact number of frames ffmpeg decodes, which a VBR file's stated duration can miss.
+qint64 decodedFrames(const QString &file) {
+    QByteArray errors;
+    if (runFfmpeg({"-i", file, "-map", "0:a:0", "-af", "astats=measure_perchannel=none:measure_overall=Number_of_samples",
+                   "-f", "null", "-"},
+                  &errors) != 0)
+        return 0;
+    static const QRegularExpression count("Number of samples: ([0-9]+)");
+    const auto m = count.match(QString::fromUtf8(errors));
+    return m.hasMatch() ? m.captured(1).toLongLong() : 0;
+}
+
+// Runs the export, printing where it went; `seconds` is its length.
+int writeExport(const ExportRequest &job, const QStringList &args) {
+    QString error;
+    const QString result = runExport(job, {}, nullptr, &error);
+    if (result.isEmpty())
+        return fail(error);
+    const double seconds = probe(result).seconds;
+    if (args.contains("--json"))
+        out(QString::fromUtf8(QJsonDocument(QJsonObject{{"output", result}, {"duration", seconds}}).toJson(QJsonDocument::Compact)));
+    else
+        out(QString("Exported %1 (%2 s)").arg(result).arg(seconds, 0, 'f', 2));
+    return 0;
+}
+
+// Checks <in> and -o <out>, and fills in the request's input, rate, format and target.
+int prepare(const QStringList &args, const char *command, ExportRequest *job, Probe *p) {
+    const QString input = args.value(1), output = option(args, "-o");
+    if (input.isEmpty() || input.startsWith('-') || output.isEmpty())
+        return fail(QString("%1 needs <in> and -o <out>.").arg(command));
+    job->format = formatForPath(output);
+    if (job->format.isEmpty())
         return fail("The output must end in .wav, .flac, .mp3, .opus or .m4a.");
     if (QFileInfo::exists(output))
         return fail(QString("%1 already exists, and Tape never overwrites a file.").arg(output));
-    const Probe p = probe(input);
-    if (!p.error.isEmpty())
-        return fail(p.error);
+    *p = probe(input);
+    if (!p->error.isEmpty())
+        return fail(p->error);
+    job->input = input;
+    job->rate = p->rate;
+    job->target = QFileInfo(output).absoluteFilePath();
+    return 0;
+}
+
+int exportCommand(const QStringList &args) {
+    const QString editsPath = option(args, "--edits");
+    if (editsPath.isEmpty())
+        return fail("export needs <in>, --edits <edits.json> and -o <out>.");
+    ExportRequest job;
+    Probe p;
+    if (const int code = prepare(args, "export", &job, &p))
+        return code;
 
     QFile file(editsPath);
     if (!file.open(QIODevice::ReadOnly))
@@ -105,34 +154,70 @@ int exportCommand(const QStringList &args) {
     if (!doc.isObject())
         return fail(QString("%1 isn't a JSON edit list: %2").arg(editsPath, parseError.errorString()));
     QString error;
-    const auto edits = EditList::fromJson(doc.object(), p.rate, qint64(std::ceil(p.seconds * p.rate)), &error);
+    auto edits = EditList::fromJson(doc.object(), p.rate, qint64(std::ceil(p.seconds * p.rate)), &error);
+    // The stated duration can fall short of what decodes; then count the frames.
+    if (!edits)
+        edits = EditList::fromJson(doc.object(), p.rate, decodedFrames(job.input), &error);
     if (!edits)
         return fail(error);
+    job.edits = *edits;
+    return writeExport(job, args);
+}
 
-    Export job;
-    QEventLoop loop;
-    QString result;
-    bool ok = false;
-    QObject::connect(&job, &Export::finished, &loop, [&](const QString &path) { result = path, ok = true, loop.quit(); });
-    QObject::connect(&job, &Export::failed, &loop, [&](const QString &message) { result = message, loop.quit(); });
-    job.start(input, *edits, p.rate, format, QFileInfo(output).absoluteFilePath(), false);
-    if (job.running())
-        loop.exec();
-    if (!ok)
-        return fail(result);
+int cleanCommand(const QStringList &args) {
+    ExportRequest job;
+    Probe p;
+    if (const int code = prepare(args, "clean", &job, &p))
+        return code;
+    if (const QString loudness = option(args, "--loudness"); !loudness.isEmpty()) {
+        bool ok = false;
+        job.loudness = loudness.toDouble(&ok);
+        if (!ok || job.loudness < -70 || job.loudness > -5)
+            return fail("--loudness takes LUFS between -70 and -5, like -16.");
+    }
+    job.edits = EditList::whole(decodedFrames(job.input));
+    job.edits.clean = true;
+    return writeExport(job, args);
+}
 
-    const double seconds = double(edits->length()) / p.rate;
-    if (args.contains("--json"))
-        out(QString::fromUtf8(QJsonDocument(QJsonObject{{"output", result}, {"duration", seconds}}).toJson(QJsonDocument::Compact)));
-    else
-        out(QString("Exported %1 (%2 s)").arg(result).arg(seconds, 0, 'f', 2));
+int pausesCommand(const QStringList &args) {
+    const QString input = args.value(1);
+    if (input.isEmpty() || input.startsWith('-'))
+        return fail("pauses needs a file.");
+    double longerThan = 1.0;
+    if (const QString value = option(args, "--longer-than"); !value.isEmpty()) {
+        bool ok = false;
+        longerThan = value.toDouble(&ok);
+        if (!ok || longerThan <= 0)
+            return fail("--longer-than takes seconds, like 1.0.");
+    }
+    const Probe p = probe(input);
+    if (!p.error.isEmpty())
+        return fail(p.error);
+    QString error;
+    const QVector<Pause> pauses = detectPauses(fileInput(input), longerThan, nullptr, &error);
+    if (!error.isEmpty())
+        return fail(QString("ffmpeg could not read “%1”: %2").arg(QFileInfo(input).fileName(), error));
+    QJsonArray list;
+    for (const Pause &pause : pauses)
+        list.append(QJsonObject{{"start", pause.start}, {"end", pause.end}, {"length", pause.end - pause.start}});
+    if (args.contains("--json")) {
+        out(QString::fromUtf8(QJsonDocument(QJsonObject{{"file", QFileInfo(input).absoluteFilePath()},
+                                                        {"longer_than", longerThan},
+                                                        {"pauses", list}})
+                                  .toJson(QJsonDocument::Compact)));
+    } else {
+        out(QString("%1 pauses longer than %2 s in %3").arg(pauses.size()).arg(longerThan).arg(QFileInfo(input).fileName()));
+        for (const Pause &pause : pauses)
+            out(QString("  %1 – %2  (%3 s)").arg(pause.start, 8, 'f', 2).arg(pause.end, 8, 'f', 2).arg(pause.end - pause.start, 0, 'f', 2));
+    }
     return 0;
 }
 
 } // namespace
 
 bool isCommand(const QStringList &args) {
-    static const QStringList commands{"info", "export", "--help", "-h", "help", "--version", "-v"};
+    static const QStringList commands{"info", "export", "clean", "pauses", "--help", "-h", "help", "--version", "-v"};
     if (args.isEmpty())
         return false;
     // Anything that isn't `open` or a file to open is answered offscreen,
@@ -146,6 +231,10 @@ int runCli(const QStringList &args) {
         return info(args);
     if (command == "export")
         return exportCommand(args);
+    if (command == "clean")
+        return cleanCommand(args);
+    if (command == "pauses")
+        return pausesCommand(args);
     if (command == "--version" || command == "-v") {
         out("tape " + QCoreApplication::applicationVersion());
         return 0;

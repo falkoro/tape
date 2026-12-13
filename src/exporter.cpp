@@ -4,34 +4,98 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QRandomGenerator>
+#include <QStandardPaths>
+#include <QTemporaryFile>
+#include <QThread>
+#include <algorithm>
 
-QString filterGraph(const EditList &edits, int rate) {
+#include "ffmpeg.h"
+
+QString filterGraph(const EditList &edits, int rate, const QString &tail) {
     const auto &st = edits.stretches;
+    if (st.isEmpty())
+        return {};
+    // The input is cut into pieces once, by asegment, so each sample goes to
+    // one stretch only: an atrim per stretch would send the whole file through
+    // every one of them. Neighbours overlap by their crossfade, so the even
+    // stretches come from one copy of the input and the odd ones from another.
     QStringList parts;
-    for (int i = 0; i < st.size(); ++i) {
-        const qint64 before = i > 0 ? edits.fadeFrames(i - 1, rate) : 0;
-        const qint64 after = edits.fadeFrames(i, rate);
-        const QString volume = st[i].mute ? QStringLiteral("0") : QString::number(st[i].gainDb, 'f', 6) + "dB";
-        parts << QStringLiteral("[0:a:0]atrim=start_sample=%1:end_sample=%2,asetpts=PTS-STARTPTS,volume=%3[s%4]")
-                     .arg(st[i].start - before)
-                     .arg(st[i].end + after)
-                     .arg(volume)
-                     .arg(i);
+    const int copies = st.size() > 1 ? 2 : 1;
+    parts << (copies == 2 ? QStringLiteral("[0:a:0]asplit=2[c0][c1]") : QStringLiteral("[0:a:0]anull[c0]"));
+    for (int copy = 0; copy < copies; ++copy) {
+        QStringList points, outputs;
+        qint64 at = 0;
+        for (int i = copy; i < st.size(); i += 2) {
+            const qint64 from = st[i].start - (i > 0 ? edits.fadeFrames(i - 1, rate) : 0);
+            const qint64 to = st[i].end + edits.fadeFrames(i, rate);
+            if (from > at) {
+                points << QString::number(from);
+                outputs << QString();
+            }
+            points << QString::number(to);
+            outputs << QString::number(i);
+            at = to;
+        }
+        outputs << QString();
+        QString labels;
+        for (int k = 0; k < outputs.size(); ++k)
+            labels += QStringLiteral("[p%1_%2]").arg(copy).arg(k);
+        parts << QStringLiteral("[c%1]asegment=samples=%2%3").arg(copy).arg(points.join('|'), labels);
+        for (int k = 0; k < outputs.size(); ++k) {
+            if (outputs[k].isEmpty()) {
+                parts << QStringLiteral("[p%1_%2]anullsink").arg(copy).arg(k);
+                continue;
+            }
+            const Stretch &s = st[outputs[k].toInt()];
+            const qint64 before = outputs[k].toInt() > 0 ? edits.fadeFrames(outputs[k].toInt() - 1, rate) : 0;
+            QString volume = "volume=" + (s.mute ? QStringLiteral("0") : QString::number(s.gainDb, 'f', 6) + "dB");
+            // A fade follows the reader's line from fadeFrom to fadeTo, in steps
+            // of 64 samples, each taken at its middle.
+            if (!s.mute && s.faded())
+                volume = QStringLiteral("asetnsamples=n=64:p=0,volume='%1*(%2+(%3)*clip((t*%4+32-%5)/%6,0,1))':eval=frame")
+                             .arg(double(s.gain()), 0, 'g', 9)
+                             .arg(s.fadeFrom, 0, 'g', 9)
+                             .arg(s.fadeTo - s.fadeFrom, 0, 'g', 9)
+                             .arg(rate)
+                             .arg(before)
+                             .arg(s.length());
+            parts << QStringLiteral("[p%1_%2]asetpts=PTS-STARTPTS,%3[s%4]").arg(copy).arg(k).arg(volume, outputs[k]);
+        }
     }
-    QString previous = "s0";
-    for (int i = 1; i < st.size(); ++i) {
-        const qint64 fade = edits.fadeFrames(i - 1, rate);
-        const QString joined = "j" + QString::number(i);
-        if (fade > 0)
-            parts << QStringLiteral("[%1][s%2]acrossfade=ns=%3:c1=tri:c2=tri[%4]").arg(previous).arg(i).arg(2 * fade).arg(joined);
-        else
-            parts << QStringLiteral("[%1][s%2]concat=n=2:v=0:a=1[%3]").arg(previous).arg(i).arg(joined);
-        previous = joined;
+    // Joined in pairs, then pairs of pairs, so each sample passes about
+    // log2(n) crossfades rather than all of them. A join meets the last
+    // stretch of its left side and the first of its right.
+    struct Node {
+        QString label;
+        int first, last;
+    };
+    QVector<Node> nodes;
+    for (int i = 0; i < st.size(); ++i)
+        nodes.append({"s" + QString::number(i), i, i});
+    int joins = 0;
+    while (nodes.size() > 1) {
+        QVector<Node> next;
+        for (int k = 0; k + 1 < nodes.size(); k += 2) {
+            const Node &left = nodes[k], &right = nodes[k + 1];
+            const qint64 fade = edits.fadeFrames(left.last, rate);
+            const QString joined = "j" + QString::number(++joins);
+            if (fade > 0)
+                parts << QStringLiteral("[%1][%2]acrossfade=ns=%3:c1=tri:c2=tri[%4]").arg(left.label, right.label).arg(2 * fade).arg(joined);
+            else
+                parts << QStringLiteral("[%1][%2]concat=n=2:v=0:a=1[%3]").arg(left.label, right.label, joined);
+            next.append({joined, left.first, right.last});
+        }
+        if (nodes.size() % 2)
+            next.append(nodes.last());
+        nodes = next;
     }
-    // Rename the last label to [out].
-    if (!parts.isEmpty())
-        parts.last().replace(parts.last().lastIndexOf('[' + previous + ']'), previous.size() + 2, "[out]");
-    return parts.join(';');
+    const QString previous = nodes.first().label;
+    if (!tail.isEmpty()) {
+        parts << QStringLiteral("[%1]%2[out]").arg(previous, tail);
+        return parts.join(';');
+    }
+    // The last label is only ever written, never read: it becomes [out].
+    return parts.join(';').replace('[' + previous + ']', "[out]");
 }
 
 QStringList exportFormats() {
@@ -74,95 +138,126 @@ bool placeWithoutOverwrite(const QString &temp, const QString &target) {
     return QFile::rename(temp, target);
 }
 
+QString runExport(const ExportRequest &job, const std::function<void(double)> &progress, const std::atomic<bool> *cancel,
+                  QString *error) {
+    auto fail = [&](const QString &message) {
+        if (error)
+            *error = message;
+        return QString();
+    };
+    if (job.edits.length() <= 0)
+        return fail(Export::tr("Nothing is left to export."));
+    if (encoderArgs(job.format).isEmpty())
+        return fail(Export::tr("Tape exports WAV, FLAC, MP3, Opus or M4A, not \"%1\".").arg(job.format));
+    if (QStandardPaths::findExecutable("ffmpeg").isEmpty())
+        return fail(Export::tr("Tape needs ffmpeg to export. Install it with: omarchy-pkg-add ffmpeg"));
+
+    const double seconds = double(job.edits.length()) / job.rate;
+    // Clean voice takes two passes over the edit (measure, then render) after
+    // a quick one for the noise floor; each reports its share of the bar.
+    const int passes = job.edits.clean ? 2 : 1;
+    int pass = 0;
+    auto report = [&](double at) {
+        if (progress && seconds > 0)
+            progress(std::clamp((pass + at / seconds) / passes, 0.0, 1.0));
+    };
+    auto why = [](const QByteArray &errors) {
+        const QString last = QString::fromUtf8(errors).trimmed().section('\n', -1);
+        return Export::tr("ffmpeg could not export: %1").arg(last.isEmpty() ? Export::tr("it stopped without saying why") : last);
+    };
+
+    // The graph goes to ffmpeg as a file: a long edit list is too long for one argument.
+    QTemporaryFile script(QDir::tempPath() + "/tape-graph-XXXXXX.txt");
+    auto run = [&](const QString &tail, const QStringList &output, QByteArray *errors) {
+        if ((!script.isOpen() && !script.open()) || !script.resize(0) || !script.seek(0)
+            || script.write(filterGraph(job.edits, job.rate, tail).toUtf8()) < 0 || !script.flush())
+            return -3;
+        return runFfmpeg(QStringList{"-i", job.input, "-/filter_complex", script.fileName(), "-map", "[out]", "-vn"} + output,
+                         errors, report, cancel);
+    };
+
+    QString tail;
+    QByteArray errors;
+    if (job.edits.clean) {
+        const QString chain = cleanChain(noiseFloorDb(fileInput(job.input), cancel));
+        const QString target = QStringLiteral("I=%1:TP=-1.5:LRA=11").arg(job.loudness, 0, 'f', 1);
+        const int code = run(chain + ",loudnorm=" + target + ":print_format=json", {"-f", "null", "-"}, &errors);
+        if (cancel && *cancel)
+            return fail(Export::tr("The export was stopped."));
+        const QJsonObject measured = loudnormJson(errors);
+        if (code != 0 || measured.isEmpty())
+            return fail(why(errors));
+        ++pass;
+        tail = QStringLiteral("%1,loudnorm=%2:measured_I=%3:measured_TP=%4:measured_LRA=%5:measured_thresh=%6:offset=%7:"
+                              "linear=true,aresample=%8")
+                   .arg(chain, target, measured["input_i"].toString(), measured["input_tp"].toString(),
+                        measured["input_lra"].toString(), measured["input_thresh"].toString(),
+                        measured["target_offset"].toString())
+                   .arg(job.rate);
+    }
+
+    const QFileInfo info(job.target);
+    const QString temp = info.dir().filePath(QStringLiteral(".%1.tape-%2.part")
+                                                 .arg(info.fileName())
+                                                 .arg(QRandomGenerator::global()->generate(), 8, 16, QChar('0')));
+    const int code = run(tail, encoderArgs(job.format) << "-n" << temp, &errors);
+    if (code != 0) {
+        QFile::remove(temp);
+        if (cancel && *cancel)
+            return fail(Export::tr("The export was stopped."));
+        return fail(code == -2 ? Export::tr("Tape needs ffmpeg to export. Install it with: omarchy-pkg-add ffmpeg")
+                               : why(errors));
+    }
+    QString target = job.target;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        if (placeWithoutOverwrite(temp, target)) {
+            if (progress)
+                progress(1.0);
+            return target;
+        }
+        if (!job.countUp || !QFileInfo::exists(target))
+            break;
+        target = exportPath(job.input, job.format);
+    }
+    QFile::remove(temp);
+    return fail(QFileInfo::exists(target) ? Export::tr("%1 already exists, and Tape never overwrites a file.").arg(target)
+                                          : Export::tr("Could not move the export into place as %1.").arg(target));
+}
+
 Export::Export(QObject *parent) : QObject(parent) {}
 
 Export::~Export() {
-    if (m_process) {
-        m_process->disconnect(this);
-        m_process->kill();
-        m_process->waitForFinished(2000);
-        QFile::remove(m_temp);
+    if (m_thread) {
+        m_cancel = true;
+        m_thread->wait();
     }
 }
 
 bool Export::running() const {
-    return m_process != nullptr;
+    return m_thread != nullptr;
 }
 
-void Export::start(const QString &input, const EditList &edits, int rate, const QString &format,
-                   const QString &target, bool countUp) {
-    if (m_process)
+void Export::start(const QString &input, const EditList &edits, int rate, const QString &format, const QString &target,
+                   bool countUp, double loudness) {
+    if (m_thread)
         return;
-    if (edits.length() <= 0) {
-        emit failed(tr("Nothing is left to export."));
-        return;
-    }
-    if (encoderArgs(format).isEmpty()) {
-        emit failed(tr("Tape exports WAV, FLAC, MP3, Opus or M4A, not \"%1\".").arg(format));
-        return;
-    }
-    m_input = input;
-    m_target = target;
-    m_format = format;
-    m_countUp = countUp;
-    m_seconds = double(edits.length()) / rate;
-    m_errors.clear();
-    const QFileInfo info(target);
-    m_temp = info.dir().filePath(QStringLiteral(".%1.tape-%2.part")
-                                     .arg(info.fileName())
-                                     .arg(QRandomGenerator::global()->generate(), 8, 16, QChar('0')));
-
-    QStringList args{"-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
-                     "-i", input, "-filter_complex", filterGraph(edits, rate), "-map", "[out]", "-vn"};
-    args << encoderArgs(format) << "-n" << m_temp;
-
+    m_cancel = false;
     m_locker = std::make_unique<QEventLoopLocker>();
-    m_process = new QProcess(this);
-    connect(m_process, &QProcess::readyReadStandardOutput, this, [this] {
-        while (m_process && m_process->canReadLine()) {
-            const QByteArray line = m_process->readLine().trimmed();
-            if (line.startsWith("out_time_us=") && m_seconds > 0)
-                emit progress(std::clamp(line.mid(12).toDouble() / 1e6 / m_seconds, 0.0, 1.0));
-        }
-    });
-    connect(m_process, &QProcess::readyReadStandardError, this, [this] { m_errors += m_process->readAllStandardError(); });
-    connect(m_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-        done(status == QProcess::NormalExit ? code : -1);
-    });
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart)
-            done(-2);
-    });
-    m_process->start("ffmpeg", args);
-}
-
-void Export::done(int code) {
-    m_process->deleteLater();
-    m_process = nullptr;
-    auto locker = std::move(m_locker);
-
-    if (code == -2) {
-        emit failed(tr("Tape needs ffmpeg to export. Install it with: omarchy-pkg-add ffmpeg"));
-        return;
-    }
-    if (code != 0) {
-        QFile::remove(m_temp);
-        const QString why = QString::fromUtf8(m_errors).trimmed().section('\n', -1);
-        emit failed(tr("ffmpeg could not export: %1").arg(why.isEmpty() ? tr("it stopped without saying why") : why));
-        return;
-    }
-    QString target = m_target;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        if (placeWithoutOverwrite(m_temp, target)) {
-            emit progress(1.0);
-            emit finished(target);
-            return;
-        }
-        if (!m_countUp || !QFileInfo::exists(target))
-            break;
-        target = exportPath(m_input, m_format);
-    }
-    QFile::remove(m_temp);
-    emit failed(QFileInfo::exists(target) ? tr("%1 already exists, and Tape never overwrites a file.").arg(target)
-                                          : tr("Could not move the export into place as %1.").arg(target));
+    const ExportRequest job{input, edits, rate, format, target, countUp, loudness};
+    m_thread.reset(QThread::create([this, job] {
+        QString error;
+        const QString path = runExport(job, [this](double f) {
+            QMetaObject::invokeMethod(this, [this, f] { emit progress(f); }, Qt::QueuedConnection);
+        }, &m_cancel, &error);
+        QMetaObject::invokeMethod(this, [this, path, error] {
+            m_thread->wait();
+            m_thread.reset();
+            auto locker = std::move(m_locker);
+            if (path.isEmpty())
+                emit failed(error);
+            else
+                emit finished(path);
+        }, Qt::QueuedConnection);
+    }));
+    m_thread->start();
 }

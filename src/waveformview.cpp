@@ -89,8 +89,9 @@ void WaveformView::paint(QPainter *painter) {
                 const qint64 first = from / Media::Block, last = std::min(blocks - 1, std::max(first, (to - 1) / Media::Block));
                 const float gain = st[j].gain();
                 for (qint64 i = first; i <= last; ++i) {
-                    lo = std::min(lo, mins[i] * gain);
-                    hi = std::max(hi, maxs[i] * gain);
+                    const float g = gain * st[j].envelope(i * Media::Block);
+                    lo = std::min(lo, mins[i] * g);
+                    hi = std::max(hi, maxs[i] * g);
                 }
             }
             if (hi >= lo) {

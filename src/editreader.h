@@ -17,6 +17,8 @@ public:
     EditReader(const float *data, qint64 frames, int channels, int rate);
 
     void setEdits(const EditList &edits);
+    // Swaps in another copy of the same audio (the cleaned one), same length.
+    void setData(const float *data);
     void seek(qint64 output);
     qint64 position() const;
     // Stop at this output frame; -1 plays to the end of the edit list.

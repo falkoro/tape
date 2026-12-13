@@ -153,6 +153,9 @@ ApplicationWindow {
                     objectName: "fileName"
                     Layout.fillWidth: true
                     text: backend.fileName || "Tape"
+                    // Set, so the mirrored layout turns it to the right; left
+                    // to itself it would follow the file name's own direction.
+                    horizontalAlignment: Text.AlignLeft
                     font.pixelSize: 18
                     font.bold: true
                     elide: Text.ElideMiddle

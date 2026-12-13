@@ -21,6 +21,11 @@ void EditReader::setEdits(const EditList &edits) {
     m_position = std::min(m_position, m_length);
 }
 
+void EditReader::setData(const float *data) {
+    QMutexLocker locker(&m_lock);
+    m_data = data;
+}
+
 void EditReader::seek(qint64 output) {
     QMutexLocker locker(&m_lock);
     m_position = std::clamp<qint64>(output, 0, m_length);
@@ -68,13 +73,14 @@ qint64 EditReader::read(float *out, qint64 frames) {
 
         if (left < 0) {
             for (int c = 0; c < m_channels; ++c)
-                frame[c] = m_gains[k] * sample(st[k].start + offset, c);
+                frame[c] = m_gains[k] * st[k].envelope(st[k].start + offset) * sample(st[k].start + offset, c);
             continue;
         }
         const float w = float(double(t - (join - fade)) + 0.5) / float(2 * fade);
         const qint64 a = st[left].end + (t - join), b = st[left + 1].start + (t - join);
+        const float ga = (1 - w) * m_gains[left] * st[left].envelope(a), gb = w * m_gains[left + 1] * st[left + 1].envelope(b);
         for (int c = 0; c < m_channels; ++c)
-            frame[c] = (1 - w) * m_gains[left] * sample(a, c) + w * m_gains[left + 1] * sample(b, c);
+            frame[c] = ga * sample(a, c) + gb * sample(b, c);
     }
     m_position += count;
     return count;
