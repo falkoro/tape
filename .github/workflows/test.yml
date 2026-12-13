@@ -32,7 +32,7 @@ jobs:
             source "$RUNNER_TEMP/PKGBUILD"
             deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
           else
-            deps=(qt6-base qt6-declarative qt6-multimedia qt6-svg qt6-wayland ffmpeg python ttf-dejavu)
+            deps=(qt6-base qt6-declarative qt6-multimedia qt6-svg qt6-wayland ffmpeg python noto-fonts)
           fi
           pacman -S --noconfirm --needed base-devel cmake dbus "${deps[@]%%[<>=]*}"
 

@@ -1,5 +1,7 @@
 # Tape
 
+![Tape with four pauses marked and a stretch of speech selected](docs/screenshot.png)
+
 A keyboard-first audio editor for voice recordings on Omarchy. Open a recording (or a
 video's sound), cut what you don't want, and export a copy next to the original. The
 original is never changed and nothing is ever overwritten.
@@ -56,6 +58,15 @@ may also carry `"fade_from"` and `"fade_to"` (0 to 1), and `"clean": true` clean
 
 `TAPE_RECORD_INPUT` replaces the recording's ffmpeg input options (default
 `-f pulse -i default`); the tests record a generated source with it.
+
+## Languages
+
+Tape follows the language picked in Omarchy, live. Besides English it has catalogs for
+Omarchy's 49 other languages, machine-translated through the sync script Folio uses
+(`scripts/i18n-sync.py`, taken from Folio): they are not yet reviewed by native
+speakers. A string missing from a catalog shows in English. `python3
+scripts/i18n-sync.py pending` lists what each language still lacks, and `translate
+--locale <code>` fills one with Muse.
 
 ## Build and test
 
