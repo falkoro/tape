@@ -24,6 +24,8 @@ class Backend : public QObject {
     Q_PROPERTY(double loadProgress READ loadProgress NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(QString message READ message NOTIFY changed)
+    // The message says something went wrong, so it is shown as an error.
+    Q_PROPERTY(bool messageIsProblem READ messageIsProblem NOTIFY changed)
     Q_PROPERTY(int rate READ rate NOTIFY changed)
     Q_PROPERTY(qint64 length READ length NOTIFY changed)
     Q_PROPERTY(qint64 removed READ removed NOTIFY changed)
@@ -61,6 +63,7 @@ public:
     double loadProgress() const { return m_loadProgress; }
     QString error() const { return m_error; }
     QString message() const { return m_message; }
+    bool messageIsProblem() const { return m_problem; }
     int rate() const { return m_media.rate(); }
     qint64 length() const;
     qint64 removed() const;
@@ -141,7 +144,7 @@ private:
     bool needsSelection();
     void apply(const std::function<void(EditList &)> &edit, const QString &message);
     void restore(const EditList &edits);
-    void say(const QString &message);
+    void say(const QString &message, bool problem = false);
     void useCleanData();
     void save();
     void shortenPauses();
@@ -158,7 +161,7 @@ private:
     double m_loadProgress = 0, m_exportProgress = 0, m_cleanProgress = 0;
     double m_pauseLonger = 1.0, m_pauseTarget = 0.5;
     QVector<QPair<qint64, qint64>> m_pauses; // source frames
-    bool m_findingPauses = false;
+    bool m_findingPauses = false, m_problem = false;
     std::optional<EditList> m_saved;
     QString m_cacheRoot, m_recordings;
     qint64 m_position = 0, m_selStart = -1, m_selEnd = -1, m_anchor = -1;

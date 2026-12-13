@@ -354,7 +354,7 @@ ApplicationWindow {
                     objectName: "message"
                     Layout.fillWidth: true
                     text: backend.message
-                    color: win.mutedColor
+                    color: backend.messageIsProblem ? win.errorColor : win.mutedColor
                     elide: Text.ElideRight
                 }
                 Label {

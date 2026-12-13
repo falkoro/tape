@@ -1,4 +1,6 @@
 #include <QDir>
+#include <QPainter>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -18,6 +20,7 @@
 #include "filepicker.h"
 #include "theme.h"
 #include "translator.h"
+#include "waveformview.h"
 
 namespace {
 
@@ -729,7 +732,52 @@ private slots:
         backend.record();
         QTRY_VERIFY_WITH_TIMEOUT(!backend.recording(), 10000);
         QVERIFY2(backend.message().startsWith("Tape could not record"), qPrintable(backend.message()));
+        QVERIFY(backend.messageIsProblem());
         qunsetenv("TAPE_RECORD_INPUT");
+    }
+
+    // 2,000 separate cuts, each its own undo step: how long a cut, a redraw
+    // and an undo take at the end, and what the history costs in memory.
+    void backendStaysQuickWithLongEditLists() {
+        QTemporaryDir dir;
+        QVERIFY(generate(dir.filePath("long.wav"), "sine=frequency=300:sample_rate=48000:duration=300"));
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        backend.open(dir.filePath("long.wav"));
+        QTRY_VERIFY_WITH_TIMEOUT(backend.ready(), 30000);
+        auto rss = [] {
+            QFile status("/proc/self/status");
+            status.open(QIODevice::ReadOnly);
+            const QString text = QString::fromUtf8(status.readAll());
+            return text.section("VmRSS:", 1).trimmed().section(' ', 0, 0).toLongLong() / 1024;
+        };
+        const qint64 before = rss();
+        QElapsedTimer all, one;
+        all.start();
+        qint64 slowest = 0;
+        for (int i = 2000; i >= 1; --i) {
+            backend.select(i * 6000, i * 6000 + 480);
+            one.start();
+            backend.cut();
+            slowest = std::max(slowest, one.elapsed());
+        }
+        const qint64 cutting = all.elapsed();
+        QCOMPARE(backend.edits().stretches.size(), 2001);
+
+        WaveformView view;
+        view.setBackend(&backend);
+        view.setSize(QSizeF(1060, 420));
+        QImage image(1060, 420, QImage::Format_ARGB32_Premultiplied);
+        QPainter painter(&image);
+        one.start();
+        view.paint(&painter);
+        const qint64 painting = one.elapsed();
+        one.start();
+        backend.undo();
+        const qint64 undoing = one.elapsed();
+        qInfo("2000 cuts: %lld ms in all, slowest %lld ms; redraw %lld ms; undo %lld ms; history +%lld MB",
+              cutting, slowest, painting, undoing, rss() - before);
+        QVERIFY(slowest < 100);
+        QVERIFY(painting < 100);
     }
 
     void windowMarksPausesAndCleans() {

@@ -26,7 +26,7 @@ Backend::Backend(FilePicker *picker, const QString &cacheRoot, QObject *parent)
     if (!m_picker->parent())
         m_picker->setParent(this);
     connect(m_picker, &FilePicker::openSelected, this, [this](const QUrl &url) { open(url.toString()); });
-    connect(m_picker, &FilePicker::failed, this, &Backend::say);
+    connect(m_picker, &FilePicker::failed, this, [this](const QString &message) { say(message, true); });
 
     connect(&m_media, &Media::probed, this, &Backend::changed);
     connect(&m_media, &Media::peaksChanged, this, &Backend::waveformChanged);
@@ -64,10 +64,14 @@ Backend::Backend(FilePicker *picker, const QString &cacheRoot, QObject *parent)
         m_cleanProgress = fraction;
         emit changed();
     });
-    connect(&m_media, &Media::cleanReady, this, &Backend::useCleanData);
+    connect(&m_media, &Media::cleanReady, this, [this] {
+        useCleanData();
+        if (m_edits.clean)
+            say(tr("Clean voice on"));
+    });
     connect(&m_media, &Media::cleanFailed, this, [this](const QString &message) {
         m_edits.clean = false;
-        say(message);
+        say(message, true);
     });
     connect(&m_media, &Media::pausesFound, this, [this](const QVector<Pause> &found) {
         m_findingPauses = false;
@@ -83,8 +87,7 @@ Backend::Backend(FilePicker *picker, const QString &cacheRoot, QObject *parent)
 
     connect(&m_recorder, &Recorder::levelChanged, this, &Backend::recordLevelChanged);
     connect(&m_recorder, &Recorder::failed, this, [this](const QString &message) {
-        emit changed();
-        say(message);
+        say(message, true);
     });
     // The recording stays untouched in ~/Music/Tape and opens like any file.
     connect(&m_recorder, &Recorder::finished, this, [this](const QString &file) {
@@ -94,8 +97,7 @@ Backend::Backend(FilePicker *picker, const QString &cacheRoot, QObject *parent)
         for (int n = 2; QFileInfo::exists(target); ++n)
             target = m_recordings + "/" + stem + " " + QString::number(n) + ".wav";
         if (!QFile::rename(file, target)) {
-            say(tr("Tape could not keep the recording in %1.").arg(m_recordings));
-            emit changed();
+            say(tr("Tape could not keep the recording in %1.").arg(m_recordings), true);
             return;
         }
         open(target);
@@ -129,8 +131,9 @@ EditList Backend::displayEdits() const {
     return ready() ? m_edits : EditList::whole(m_media.expectedFrames());
 }
 
-void Backend::say(const QString &message) {
+void Backend::say(const QString &message, bool problem) {
     m_message = message;
+    m_problem = problem;
     emit changed();
 }
 
@@ -207,7 +210,7 @@ void Backend::togglePlay() {
         problem = m_player.play(m_position, -1);
     }
     if (!problem.isEmpty()) {
-        say(problem);
+        say(problem, true);
         return;
     }
     m_tick.start();
@@ -453,7 +456,7 @@ void Backend::exportAs(const QString &format) {
     });
     connect(&m_export, &Export::failed, context, [this, context](const QString &message) {
         context->deleteLater();
-        say(message);
+        say(message, true);
     });
     m_exportProgress = 0;
     m_export.start(m_media.path(), m_edits, rate(), format, exportPath(m_media.path(), format), true);
@@ -569,7 +572,7 @@ void Backend::record() {
     const QString problem = m_recorder.start(m_cacheRoot + "/recording.wav.part");
     if (!problem.isEmpty()) {
         if (hasFile())
-            say(problem);
+            say(problem, true);
         else {
             m_error = problem;
             emit changed();
