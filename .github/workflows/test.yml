@@ -25,10 +25,15 @@ jobs:
 
       - name: Install the package's dependencies
         # The package lives in omarchy-pkgs, so its PKGBUILD is the one list of what the app needs and CI reads it rather than keeping a copy.
+        # Tape's recipe hasn't landed in omarchy-pkgs yet, so the download 404s; until it does, CI installs the
+        # copy of its dependencies below instead. Delete the else branch once the recipe is there.
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/omacom/omarchy-pkgs/master/pkgbuilds/${{ github.event.repository.name }}/PKGBUILD" -o "$RUNNER_TEMP/PKGBUILD"
-          source "$RUNNER_TEMP/PKGBUILD"
-          deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
+          if curl -fsSL "https://raw.githubusercontent.com/omacom/omarchy-pkgs/master/pkgbuilds/${{ github.event.repository.name }}/PKGBUILD" -o "$RUNNER_TEMP/PKGBUILD"; then
+            source "$RUNNER_TEMP/PKGBUILD"
+            deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
+          else
+            deps=(qt6-base qt6-declarative qt6-multimedia qt6-svg qt6-wayland ffmpeg python ttf-dejavu)
+          fi
           pacman -S --noconfirm --needed base-devel cmake dbus "${deps[@]%%[<>=]*}"
 
       - name: Set up a user and a locale like a desktop's
