@@ -82,6 +82,64 @@ bool generateNoisySpeech(const QString &path) {
                             "[0][1]amix=inputs=2:normalize=0", "-ac", "1", path});
     return ffmpeg.waitForFinished(60000) && ffmpeg.exitCode() == 0;
 }
+// The hiss tests' voice: pauses here, and a 0.6 s gap at 13.0–13.6 too short to count.
+const QVector<Pause> hissPauses{{2.5, 4.0}, {7.0, 9.2}, {11.0, 12.3}};
+bool hissTalking(double t) {
+    for (const Pause &p : hissPauses)
+        if (t >= p.start && t < p.end)
+            return false;
+    return !(t >= 13.0 && t < 13.6);
+}
+// 15 s of a speech-like voice at 48 kHz over white or pink noise at exactly noiseDb RMS.
+QVector<float> voiceInNoise(const char *colour, double noiseDb, int seed) {
+    const int rate = 48000;
+    const qint64 frames = 15 * rate;
+    std::mt19937 random(seed);
+    std::normal_distribution<double> gauss;
+    QVector<double> noise(frames);
+    double b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, energy = 0;
+    for (qint64 i = 0; i < frames; ++i) {
+        const double w = gauss(random);
+        if (QByteArray(colour) == "pink") { // Paul Kellet's pink filter
+            b0 = 0.99886 * b0 + w * 0.0555179; b1 = 0.99332 * b1 + w * 0.0750759;
+            b2 = 0.96900 * b2 + w * 0.1538520; b3 = 0.86650 * b3 + w * 0.3104856;
+            b4 = 0.55000 * b4 + w * 0.5329522; b5 = -0.7616 * b5 - w * 0.0168980;
+            noise[i] = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
+            b6 = w * 0.115926;
+        } else {
+            noise[i] = w;
+        }
+        energy += noise[i] * noise[i];
+    }
+    const double scale = std::pow(10, noiseDb / 20) / std::sqrt(energy / frames);
+    QVector<float> mono(frames);
+    for (qint64 i = 0; i < frames; ++i) {
+        const double t = double(i) / rate, f = 140 + 20 * std::sin(2 * M_PI * 0.7 * t);
+        const double voice = hissTalking(t) ? 0.3 * (0.3 + 0.7 * std::pow(std::sin(M_PI * 3.1 * t), 2))
+                                                  * (0.6 * std::sin(2 * M_PI * f * t) + 0.3 * std::sin(4 * M_PI * f * t)
+                                                     + 0.1 * std::sin(6 * M_PI * 150 * t))
+                                            : 0.0;
+        mono[i] = float(voice + noise[i] * scale);
+    }
+    return mono;
+}
+bool writeWav(const QVector<float> &mono, const QString &wav) {
+    QProcess ffmpeg;
+    ffmpeg.start("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "1",
+                            "-i", "-", "-c:a", "pcm_f32le", wav});
+    ffmpeg.write(reinterpret_cast<const char *>(mono.constData()), mono.size() * 4);
+    ffmpeg.closeWriteChannel();
+    return ffmpeg.waitForFinished(30000) && ffmpeg.exitCode() == 0;
+}
+// Mean power (dB) over the given stretches of a 48 kHz mono signal.
+double powerDb(const QVector<float> &mono, const QVector<Pause> &spans) {
+    double energy = 0;
+    qint64 n = 0;
+    for (const Pause &s : spans)
+        for (qint64 i = qint64(s.start * 48000); i < qint64(s.end * 48000) && i < mono.size(); ++i, ++n)
+            energy += double(mono[i]) * mono[i];
+    return 10 * std::log10(energy / std::max<qint64>(n, 1) + 1e-24);
+}
 // Mean level (dB) of the 100 ms windows lying wholly in pauses, or wholly in speech.
 double level(const float *mono, qint64 frames, bool inSpeech) {
     double sum = 0;
@@ -557,6 +615,32 @@ private slots:
         QVERIFY(gap < rawGap - 3);
     }
 
+    // The clean chain alone (no loudness step) on white and pink noise at
+    // -50 dB RMS: the pauses drop at least 10 dB further than the voice, and
+    // the voice itself moves 1 dB or less.
+    void cleanDropsHissNotVoice() {
+        QTemporaryDir dir;
+        const QVector<Pause> gaps{{2.8, 3.7}, {7.3, 8.9}, {11.3, 12.0}}, talk{{0.3, 2.2}, {4.3, 6.7}, {9.5, 10.7}};
+        for (const char *colour : {"white", "pink"}) {
+            const QVector<float> raw = voiceInNoise(colour, -50, 3);
+            const QString wav = dir.filePath(QString("%1.wav").arg(colour));
+            QVERIFY(writeWav(raw, wav));
+            const QString chain = cleanChain(noiseFloorDb(fileInput(wav)));
+            QProcess ffmpeg;
+            ffmpeg.start("ffmpeg", {"-nostdin", "-loglevel", "error", "-i", wav, "-af", chain, "-f", "f32le", "-c:a", "pcm_f32le", "-"});
+            QVERIFY(ffmpeg.waitForFinished(60000) && ffmpeg.exitCode() == 0);
+            const QByteArray out = ffmpeg.readAllStandardOutput();
+            QVector<float> clean(out.size() / 4);
+            memcpy(clean.data(), out.constData(), clean.size() * 4);
+            const double voice = powerDb(clean, talk) - powerDb(raw, talk);
+            const double relative = powerDb(raw, gaps) - powerDb(clean, gaps) + voice;
+            qInfo("%s noise at -50 dB with %s: pauses %.1f -> %.1f dB, voice %+.2f dB, %.1f dB relative drop", colour,
+                  qPrintable(chain), powerDb(raw, gaps), powerDb(clean, gaps), voice, relative);
+            QVERIFY(std::abs(voice) <= 1);
+            QVERIFY(relative >= 10);
+        }
+    }
+
     void cleanExportMeetsLoudness() {
         QTemporaryDir dir;
         const QString source = dir.filePath("noisy.wav");
@@ -597,47 +681,14 @@ private slots:
     void pausesFoundUnderHiss() {
         QTemporaryDir dir;
         const int rate = 48000;
-        const double length = 15;
-        const QVector<Pause> truth{{2.5, 4.0}, {7.0, 9.2}, {11.0, 12.3}};
-        auto talking = [&](double t) {
-            for (const Pause &p : truth)
-                if (t >= p.start && t < p.end)
-                    return false;
-            return !(t >= 13.0 && t < 13.6);
-        };
-        const qint64 frames = qint64(length * rate);
+        const QVector<Pause> truth = hissPauses;
+        const qint64 frames = qint64(15.0 * rate);
         int worst = 0;
         double worstEdge = 0;
         for (const char *colour : {"white", "pink"}) {
             for (double noiseDb : {-60.0, -50.0, -45.0}) {
                 for (int seed = 1; seed <= 10; ++seed) {
-                    std::mt19937 random(seed);
-                    std::normal_distribution<double> gauss;
-                    QVector<double> noise(frames);
-                    double b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, energy = 0;
-                    for (qint64 i = 0; i < frames; ++i) {
-                        const double w = gauss(random);
-                        if (QByteArray(colour) == "pink") { // Paul Kellet's pink filter
-                            b0 = 0.99886 * b0 + w * 0.0555179; b1 = 0.99332 * b1 + w * 0.0750759;
-                            b2 = 0.96900 * b2 + w * 0.1538520; b3 = 0.86650 * b3 + w * 0.3104856;
-                            b4 = 0.55000 * b4 + w * 0.5329522; b5 = -0.7616 * b5 - w * 0.0168980;
-                            noise[i] = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
-                            b6 = w * 0.115926;
-                        } else {
-                            noise[i] = w;
-                        }
-                        energy += noise[i] * noise[i];
-                    }
-                    const double scale = std::pow(10, noiseDb / 20) / std::sqrt(energy / frames);
-                    QVector<float> mono(frames);
-                    for (qint64 i = 0; i < frames; ++i) {
-                        const double t = double(i) / rate, f = 140 + 20 * std::sin(2 * M_PI * 0.7 * t);
-                        const double voice = talking(t) ? 0.3 * (0.3 + 0.7 * std::pow(std::sin(M_PI * 3.1 * t), 2))
-                                                              * (0.6 * std::sin(2 * M_PI * f * t) + 0.3 * std::sin(4 * M_PI * f * t)
-                                                                 + 0.1 * std::sin(6 * M_PI * 150 * t))
-                                                        : 0.0;
-                        mono[i] = float(voice + noise[i] * scale);
-                    }
+                    const QVector<float> mono = voiceInNoise(colour, noiseDb, seed);
                     PauseFinder finder(rate, 1);
                     finder.add(mono.constData(), frames);
                     const QVector<Pause> found = finder.pauses(1.0);
@@ -653,15 +704,8 @@ private slots:
                     }
                     // The same file through ffmpeg, as `tape pauses` reads it.
                     if (seed <= 3) {
-                        const QString raw = dir.filePath("noisy.f32"), wav = dir.filePath("noisy.wav");
-                        QFile out(raw);
-                        QVERIFY(out.open(QIODevice::WriteOnly));
-                        out.write(reinterpret_cast<const char *>(mono.constData()), frames * 4);
-                        out.close();
-                        QProcess ffmpeg;
-                        ffmpeg.start("ffmpeg", {"-nostdin", "-loglevel", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "1",
-                                                "-i", raw, "-c:a", "pcm_f32le", wav});
-                        QVERIFY(ffmpeg.waitForFinished(30000) && ffmpeg.exitCode() == 0);
+                        const QString wav = dir.filePath("noisy.wav");
+                        QVERIFY(writeWav(mono, wav));
                         QString error;
                         const QVector<Pause> cli = pausesInFile(wav, rate, 1, 1.0, &error);
                         QVERIFY2(error.isEmpty(), qPrintable(error));

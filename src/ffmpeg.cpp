@@ -86,8 +86,11 @@ double noiseFloorDb(const QStringList &input, const std::atomic<bool> *cancel) {
 }
 
 QString cleanChain(double noiseFloor) {
-    // afftdn's noise floor setting only goes from -80 to -20 dB.
-    return QStringLiteral("afftdn=nr=24:nf=%1,highpass=f=80").arg(std::clamp(noiseFloor, -80.0, -20.0), 0, 'f', 1);
+    // afftdn's floor setting sits 10 dB above the measured floor: set at the
+    // floor it only took pink noise down about 7 dB; 10 dB up takes white
+    // and pink noise down 14 to 24 dB while a voice moves under 1 dB.
+    // The setting only goes from -80 to -20 dB.
+    return QStringLiteral("afftdn=nr=24:nf=%1,highpass=f=80").arg(std::clamp(noiseFloor + 10, -80.0, -20.0), 0, 'f', 1);
 }
 
 QJsonObject loudnormJson(const QByteArray &errors) {
