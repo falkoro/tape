@@ -614,6 +614,44 @@ private slots:
         qputenv("PATH", path);
     }
 
+    // A file that would decode to more than the disk holds is refused before
+    // decoding, with the reason (ffprobe here claims it lasts 30 years).
+    void openSaysWhenTheDiskIsShort() {
+        QTemporaryDir dir;
+        QFile fake(dir.filePath("ffprobe"));
+        QVERIFY(fake.open(QIODevice::WriteOnly));
+        fake.write("#!/bin/sh\necho '{\"streams\":[{\"sample_rate\":\"48000\",\"channels\":2}],"
+                   "\"format\":{\"duration\":\"1000000000\"}}'\n");
+        fake.close();
+        fake.setPermissions(QFileDevice::ExeOwner | QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        const QByteArray path = qgetenv("PATH");
+        qputenv("PATH", dir.path().toUtf8() + ':' + path);
+        QVERIFY(generate(dir.filePath("tone.wav"), "sine=d=1"));
+        Media media(dir.filePath("cache"));
+        QSignalSpy failed(&media, &Media::failed);
+        media.open(dir.filePath("tone.wav"));
+        QVERIFY(failed.wait(10000));
+        qputenv("PATH", path);
+        QVERIFY2(failed.first().first().toString().startsWith("Not enough free disk space"),
+                 qPrintable(failed.first().first().toString()));
+        QVERIFY(!QFileInfo::exists(media.folder() + "/audio.f32"));
+    }
+
+    // The cache keeps the decoded copies of the last five files.
+    void cacheKeepsTheLastFiveFiles() {
+        QTemporaryDir dir;
+        Media media(dir.filePath("cache"));
+        for (int i = 0; i < 7; ++i) {
+            const QString file = dir.filePath(QString("tone%1.wav").arg(i));
+            QVERIFY(generate(file, QString("sine=frequency=%1:d=0.5").arg(200 + i * 50)));
+            QSignalSpy ready(&media, &Media::ready);
+            media.open(file);
+            QVERIFY(ready.wait(10000));
+            QTest::qWait(50); // a newer modification time for each
+        }
+        QCOMPARE(QDir(dir.filePath("cache")).entryList(QDir::Dirs | QDir::NoDotAndDotDot).size(), Media::KeepFiles);
+    }
+
     void probeTone() {
         QTemporaryDir dir;
         QVERIFY(generate(dir.filePath("a.wav"), "sine=sample_rate=44100:duration=2", {"-ac", "2"}));
