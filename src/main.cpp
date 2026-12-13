@@ -78,6 +78,20 @@ int main(int argc, char *argv[]) {
             }, Qt::SingleShotConnection);
     }
 
+    // The same for a file passed in: when its waveform starts to show, and
+    // when it is whole (decoded, every peak known).
+    if (qEnvironmentVariableIsSet("TAPE_TIME_WAVEFORM")) {
+        QObject::connect(&backend.media(), &Media::peaksChanged, &app, [&sinceStart] {
+            printf("waveform starts after %lld ms\n", sinceStart.elapsed());
+            fflush(stdout);
+        }, Qt::SingleShotConnection);
+        QObject::connect(&backend.media(), &Media::ready, &app, [&sinceStart] {
+            printf("waveform whole after %lld ms\n", sinceStart.elapsed());
+            fflush(stdout);
+            QCoreApplication::quit();
+        });
+    }
+
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
     // press the keys in OMARCHY_LOOK_KEYS through the window's Shortcuts,
