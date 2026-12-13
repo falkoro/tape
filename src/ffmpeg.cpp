@@ -86,7 +86,11 @@ QString cleanChain(double noiseFloor) {
 }
 
 QJsonObject loudnormJson(const QByteArray &errors) {
-    const qsizetype close = errors.lastIndexOf('}'), open = errors.lastIndexOf('{', close);
+    // Only the block loudnorm itself printed, never text from the input's tags.
+    const qsizetype from = errors.lastIndexOf("[Parsed_loudnorm");
+    if (from < 0)
+        return {};
+    const qsizetype open = errors.indexOf('{', from), close = errors.indexOf('}', open);
     return open >= 0 && close > open ? QJsonDocument::fromJson(errors.mid(open, close - open + 1)).object() : QJsonObject();
 }
 

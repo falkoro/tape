@@ -8,6 +8,7 @@
 #include <QTemporaryFile>
 #include <QThread>
 #include <algorithm>
+#include <cmath>
 
 #include "ffmpeg.h"
 
@@ -188,11 +189,19 @@ QString runExport(const ExportRequest &job, const std::function<void(double)> &p
         if (code != 0 || measured.isEmpty())
             return fail(why(errors));
         ++pass;
+        // The measured values go into the next graph, so only finite numbers
+        // written by Tape itself are accepted.
+        QStringList values;
+        for (const char *key : {"input_i", "input_tp", "input_lra", "input_thresh", "target_offset"}) {
+            bool ok = false;
+            const double value = measured[key].toString().toDouble(&ok);
+            if (!ok || !std::isfinite(value))
+                return fail(Export::tr("Tape could not measure the loudness of this recording."));
+            values << QString::number(value, 'f', 2);
+        }
         tail = QStringLiteral("%1,loudnorm=%2:measured_I=%3:measured_TP=%4:measured_LRA=%5:measured_thresh=%6:offset=%7:"
                               "linear=true,aresample=%8")
-                   .arg(chain, target, measured["input_i"].toString(), measured["input_tp"].toString(),
-                        measured["input_lra"].toString(), measured["input_thresh"].toString(),
-                        measured["target_offset"].toString())
+                   .arg(chain, target, values[0], values[1], values[2], values[3], values[4])
                    .arg(job.rate);
     }
 
