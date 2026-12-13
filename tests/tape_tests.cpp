@@ -188,6 +188,17 @@ bool openTone(Backend &backend, const QTemporaryDir &dir) {
     return QTest::qWaitFor([&] { return backend.ready() || !backend.error().isEmpty(); }, 10000) && backend.ready();
 }
 
+// 6.5 s: tone, a 2 s pause, tone, a 1.5 s pause, tone, with a little noise.
+bool openPauses(Backend &backend, const QTemporaryDir &dir) {
+    const QString path = dir.filePath("pauses.wav");
+    if (!QFileInfo::exists(path)
+        && !generate(path, "aevalsrc='0.4*sin(2*PI*300*t)*(lt(t,1)+between(t,3,4)+between(t,5.5,6.5))"
+                           "+0.002*(random(0)*2-1)':s=48000:d=6.5"))
+        return false;
+    backend.open(path);
+    return QTest::qWaitFor([&] { return backend.ready() || !backend.error().isEmpty(); }, 10000) && backend.ready();
+}
+
 } // namespace
 
 void qml_register_types_Tape();
@@ -608,6 +619,159 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(problem->isVisible(), 10000);
         QVERIFY(problem->property("text").toString().contains("doesn't exist"));
         QVERIFY(!item(window->contentItem(), "wave")->isVisible());
+        QCoreApplication::removeTranslator(&translator);
+    }
+    void backendShortensPausesAsOneStep() {
+        QTemporaryDir dir;
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        QVERIFY(openPauses(backend, dir));
+        const qint64 whole = backend.length();
+        backend.pauses();
+        QVERIFY(backend.findingPauses());
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.findingPauses(), 10000);
+        QCOMPARE(backend.pauseCount(), 2);
+        QVERIFY(backend.message().contains("P again"));
+        const auto marks = backend.pauseMarks();
+        QVERIFY(std::abs(marks[0].first - 48000) < 2400 && std::abs(marks[0].second - 3 * 48000) < 2400);
+
+        // Ctrl+arrows stop at the pauses too.
+        backend.seek(0);
+        backend.jump(1);
+        QCOMPARE(backend.position(), marks[0].first);
+
+        backend.pauses();
+        QCOMPARE(backend.pauseCount(), 0);
+        // 2 s and 1.5 s become 0.5 s each: 2.5 s shorter.
+        QVERIFY2(std::abs(whole - backend.length() - qint64(2.5 * 48000)) < 4800,
+                 qPrintable(QString::number(double(whole - backend.length()) / 48000)));
+        backend.undo();
+        QCOMPARE(backend.length(), whole);
+
+        // Shift+P's two values.
+        QVERIFY(!backend.setPauseRule(1.0, 1.0));
+        QVERIFY(backend.setPauseRule(1.8, 0.3));
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.findingPauses(), 10000);
+        QCOMPARE(backend.pauseCount(), 1);
+        backend.pauses();
+        QVERIFY(std::abs(whole - backend.length() - qint64(1.7 * 48000)) < 4800);
+    }
+
+    void backendFadesAndCleans() {
+        QTemporaryDir dir;
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        QVERIFY(openPauses(backend, dir));
+        backend.fade();
+        QVERIFY(backend.message().contains("Select a part first"));
+        backend.select(0, 48000);
+        backend.fade();
+        QVERIFY(backend.message().startsWith("Faded in"));
+        QCOMPARE(backend.edits().stretches.first().fadeFrom, 0.0);
+        backend.select(backend.length() - 48000, backend.length());
+        backend.fade();
+        QVERIFY(backend.message().startsWith("Faded out"));
+
+        // The raw sound plays until the cleaned copy is ready, then the
+        // cleaned one from the same moment.
+        backend.seek(2 * 48000);
+        backend.toggleClean();
+        QVERIFY(backend.clean());
+        QVERIFY(!backend.cleanHeard());
+        QTRY_VERIFY_WITH_TIMEOUT(backend.cleanHeard(), 30000);
+        QCOMPARE(backend.position(), 2 * 48000);
+        QCOMPARE(backend.media().peakMin().size(), backend.media().frames() / Media::Block + 1);
+        // Undo takes back the fade, not clean voice.
+        backend.undo();
+        QVERIFY(backend.clean());
+        backend.toggleClean();
+        QVERIFY(!backend.cleanHeard());
+        backend.toggleClean();
+        QVERIFY(backend.cleanHeard()); // at once, the copy is kept
+
+        // The edits are kept in the cache, and offered again on reopening.
+        QVERIFY(QFileInfo::exists(backend.media().folder() + "/edits.json"));
+        const EditList kept = backend.edits();
+        Backend again(new FakePicker, dir.filePath("cache"));
+        QVERIFY(openPauses(again, dir));
+        QVERIFY(again.canContinue());
+        QCOMPARE(again.length(), backend.media().frames());
+        again.continueSaved();
+        QVERIFY(!again.canContinue());
+        QVERIFY(again.edits() == kept);
+        QTRY_VERIFY_WITH_TIMEOUT(again.cleanHeard(), 10000);
+        again.undo();
+        QCOMPARE(again.length(), backend.media().frames());
+
+        Backend third(new FakePicker, dir.filePath("cache"));
+        QVERIFY(openPauses(third, dir));
+        QVERIFY(third.canContinue());
+        third.discardSaved();
+        QVERIFY(!QFileInfo::exists(third.media().folder() + "/edits.json"));
+    }
+
+    void backendRecordsAFakeSource() {
+        QTemporaryDir dir;
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        backend.setRecordingsFolder(dir.filePath("Music/Tape"));
+        qputenv("TAPE_RECORD_INPUT", "-re -f lavfi -i sine=frequency=440:sample_rate=48000");
+        backend.record();
+        QVERIFY(backend.recording());
+        QTRY_VERIFY_WITH_TIMEOUT(backend.recordSeconds() > 1.5, 10000);
+        QVERIFY2(backend.recordLevel() > 0.05, qPrintable(QString::number(backend.recordLevel())));
+        backend.record();
+        QTRY_VERIFY_WITH_TIMEOUT(backend.ready(), 10000);
+        QVERIFY(backend.fileName().startsWith("Recording "));
+        QVERIFY(backend.media().path().startsWith(dir.filePath("Music/Tape/")));
+        QVERIFY(backend.length() > 48000 * 3 / 2);
+        QVERIFY(!QFileInfo::exists(dir.filePath("cache/recording.wav.part")));
+
+        // A source that can't be opened is said plainly, not hidden.
+        qputenv("TAPE_RECORD_INPUT", "-f pulse -i tape-no-such-source");
+        backend.record();
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.recording(), 10000);
+        QVERIFY2(backend.message().startsWith("Tape could not record"), qPrintable(backend.message()));
+        qunsetenv("TAPE_RECORD_INPUT");
+    }
+
+    void windowMarksPausesAndCleans() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        Backend backend(new FakePicker, dir.filePath("cache"));
+        QVERIFY(openPauses(backend, dir));
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        QTest::keyClick(window, Qt::Key_P);
+        auto *pauses = item(window->contentItem(), "pauses");
+        QTRY_COMPARE_WITH_TIMEOUT(pauses->property("text").toString(), QString("2 pauses marked"), 10000);
+        QTest::keyClick(window, Qt::Key_P);
+        QVERIFY(!pauses->isVisible());
+        QVERIFY(backend.canUndo());
+
+        QTest::keyClick(window, Qt::Key_C);
+        auto *clean = item(window->contentItem(), "cleanState");
+        QVERIFY(clean->isVisible());
+        QTRY_COMPARE_WITH_TIMEOUT(clean->property("text").toString(), QString("Clean voice"), 30000);
+
+        QTest::keyClick(window, Qt::Key_I);
+        QTest::keyClick(window, Qt::Key_Right);
+        QTest::keyClick(window, Qt::Key_O);
+        QTest::keyClick(window, Qt::Key_F);
+        QVERIFY(backend.message().startsWith("Faded"));
+
+        auto *rule = window->findChild<QObject *>("pauseRule");
+        QTest::keyClick(window, Qt::Key_P, Qt::ShiftModifier);
+        QTRY_VERIFY(rule->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!rule->property("opened").toBool());
         QCoreApplication::removeTranslator(&translator);
     }
 };

@@ -22,6 +22,7 @@ class WaveformView : public QQuickPaintedItem {
     Q_PROPERTY(QColor selectionColor MEMBER m_selection NOTIFY colorsChanged)
     Q_PROPERTY(QColor playheadColor MEMBER m_playhead NOTIFY colorsChanged)
     Q_PROPERTY(QColor rulerColor MEMBER m_ruler NOTIFY colorsChanged)
+    Q_PROPERTY(QColor pauseColor MEMBER m_pause NOTIFY colorsChanged)
 
 public:
     explicit WaveformView(QQuickItem *parent = nullptr);
@@ -40,5 +41,5 @@ signals:
 private:
     QPointer<Backend> m_backend;
     double m_viewStart = 0, m_viewLength = 0;
-    QColor m_wave, m_muted, m_selection, m_playhead, m_ruler;
+    QColor m_wave, m_muted, m_selection, m_playhead, m_ruler, m_pause;
 };

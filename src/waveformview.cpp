@@ -57,6 +57,15 @@ void WaveformView::paint(QPainter *painter) {
             painter->fillRect(QRectF(a, 0, std::max(1.0, b - a), h), m_selection);
     }
 
+    // Marked pauses: a band behind the wave, with a bar along the bottom.
+    for (const auto &[from, to] : m_backend->pauseMarks()) {
+        const double a = std::max(0.0, x(from)), b = std::min(w, x(to));
+        if (b > a) {
+            painter->fillRect(QRectF(a, 0, std::max(1.0, b - a), h), m_pause);
+            painter->fillRect(QRectF(a, h - 4, std::max(1.0, b - a), 4), m_pause.darker(80));
+        }
+    }
+
     // Each pixel column shows the smallest and largest sample of the output
     // frames it covers, taken from the peaks of the source stretches there.
     const QVector<qint64> starts = edits.starts();

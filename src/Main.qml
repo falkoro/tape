@@ -23,8 +23,10 @@ ApplicationWindow {
     readonly property color mutedColor: theme.colors.muted || theme.foreground
     readonly property color errorColor: theme.colors.red || "#f7768e"
     // Single-key shortcuts rest while a popup takes the keyboard.
-    readonly property bool asking: exportPopup.opened || quitDialog.opened
+    readonly property bool asking: exportPopup.opened || quitDialog.opened || pauseRule.opened || continueDialog.opened
     readonly property bool keys: !asking && !help.opened
+    // While recording, only R (to stop) works.
+    readonly property bool edit: keys && !backend.recording
     // Set once the user chose to quit without exporting.
     property bool leaving: false
 
@@ -35,12 +37,13 @@ ApplicationWindow {
 
     // m:ss, with tenths when asked, in the language's digits.
     function clock(frames, tenths) {
-        if (backend.rate <= 0)
-            return ""
+        return backend.rate > 0 ? clockSeconds(frames / backend.rate, tenths) : ""
+    }
+    function clockSeconds(time, tenths) {
         // Omarchy's format locale for the language (ar uses ar-AE: Western digits), the
         // same one the ruler uses; reading translator.language re-renders on a switch.
         const locale = Qt.locale(translator.language === "" ? "" : Qt.locale().name)
-        const total = Math.max(0, frames) / backend.rate
+        const total = Math.max(0, time)
         const minutes = Math.floor(total / 60)
         const rest = tenths ? Math.floor((total - minutes * 60) * 10) / 10 : Math.floor(total - minutes * 60)
         const seconds = rest.toLocaleString(locale, 'f', tenths ? 1 : 0)
@@ -48,21 +51,29 @@ ApplicationWindow {
     }
 
     function quit() {
-        opening = false
+        pending = ""
         if (backend.unexported && !leaving)
             quitDialog.open()
         else
             Qt.quit()
     }
 
-    // Opening another file drops the edits, so it asks first like quitting.
-    property bool opening: false
+    // Opening another file or recording drops the edits, so each asks first
+    // like quitting. `pending` says which: "open", "record", or "" to quit.
+    property string pending: ""
     function openFile() {
-        opening = true
+        pending = "open"
         if (backend.unexported)
             quitDialog.open()
         else
             backend.openDialog()
+    }
+    function record() {
+        pending = "record"
+        if (backend.unexported && !backend.recording)
+            quitDialog.open()
+        else
+            backend.record()
     }
 
     function zoom(factor, atX) {
@@ -80,7 +91,11 @@ ApplicationWindow {
     }
 
     onClosing: close => {
-        if (backend.unexported && !leaving) {
+        // Closing while recording saves the recording first, and opens it.
+        if (backend.recording) {
+            close.accepted = false
+            backend.record()
+        } else if (backend.unexported && !leaving) {
             close.accepted = false
             quitDialog.open()
         }
@@ -98,40 +113,47 @@ ApplicationWindow {
                 win.viewStart = 0
                 win.viewLength = 0
             }
+            if (backend.canContinue && !continueDialog.opened)
+                continueDialog.open()
         }
     }
 
     Shortcut { sequence: "?"; enabled: !win.asking; onActivated: help.opened ? help.close() : help.open() }
-    Shortcut { sequence: "Q"; enabled: win.keys; onActivated: win.quit() }
-    Shortcut { sequence: "Space"; enabled: win.keys; onActivated: backend.togglePlay() }
-    Shortcut { sequence: "J"; enabled: win.keys; onActivated: backend.shuttle(-1) }
-    Shortcut { sequence: "K"; enabled: win.keys; onActivated: backend.stop() }
-    Shortcut { sequence: "L"; enabled: win.keys; onActivated: backend.shuttle(1) }
-    Shortcut { sequence: "Left"; enabled: win.keys; onActivated: backend.move(-1) }
-    Shortcut { sequence: "Right"; enabled: win.keys; onActivated: backend.move(1) }
-    Shortcut { sequence: "Alt+Left"; enabled: win.keys; onActivated: backend.move(-0.1) }
-    Shortcut { sequence: "Alt+Right"; enabled: win.keys; onActivated: backend.move(0.1) }
-    Shortcut { sequence: "Shift+Left"; enabled: win.keys; onActivated: backend.extend(-0.1) }
-    Shortcut { sequence: "Shift+Right"; enabled: win.keys; onActivated: backend.extend(0.1) }
-    Shortcut { sequence: "Ctrl+Left"; enabled: win.keys; onActivated: backend.jump(-1) }
-    Shortcut { sequence: "Ctrl+Right"; enabled: win.keys; onActivated: backend.jump(1) }
-    Shortcut { sequence: "I"; enabled: win.keys; onActivated: backend.markIn() }
-    Shortcut { sequence: "O"; enabled: win.keys; onActivated: backend.markOut() }
-    Shortcut { sequence: "Esc"; enabled: win.keys; onActivated: backend.clearSelection() }
-    Shortcut { sequence: "X"; enabled: win.keys; onActivated: backend.cut() }
-    Shortcut { sequence: "Del"; enabled: win.keys; onActivated: backend.cut() }
-    Shortcut { sequence: "T"; enabled: win.keys; onActivated: backend.trim() }
-    Shortcut { sequence: "S"; enabled: win.keys; onActivated: backend.silence() }
-    Shortcut { sequence: "+"; enabled: win.keys; onActivated: backend.volume(1) }
-    Shortcut { sequence: "="; enabled: win.keys; onActivated: backend.volume(1) }
-    Shortcut { sequence: "-"; enabled: win.keys; onActivated: backend.volume(-1) }
-    Shortcut { sequence: "Ctrl+E"; enabled: win.keys && backend.ready; onActivated: exportPopup.open() }
-    Shortcut { sequence: "Ctrl+O"; enabled: win.keys; onActivated: win.openFile() }
-    Shortcut { sequence: "Ctrl+Z"; enabled: win.keys; onActivated: backend.undo() }
-    Shortcut { sequence: "Ctrl+Shift+Z"; enabled: win.keys; onActivated: backend.redo() }
-    Shortcut { sequence: "Ctrl++"; enabled: win.keys; onActivated: win.zoom(0.5, wave.width / 2) }
-    Shortcut { sequence: "Ctrl+="; enabled: win.keys; onActivated: win.zoom(0.5, wave.width / 2) }
-    Shortcut { sequence: "Ctrl+-"; enabled: win.keys; onActivated: win.zoom(2, wave.width / 2) }
+    Shortcut { sequence: "Q"; enabled: win.edit; onActivated: win.quit() }
+    Shortcut { sequence: "Space"; enabled: win.edit; onActivated: backend.togglePlay() }
+    Shortcut { sequence: "J"; enabled: win.edit; onActivated: backend.shuttle(-1) }
+    Shortcut { sequence: "K"; enabled: win.edit; onActivated: backend.stop() }
+    Shortcut { sequence: "L"; enabled: win.edit; onActivated: backend.shuttle(1) }
+    Shortcut { sequence: "Left"; enabled: win.edit; onActivated: backend.move(-1) }
+    Shortcut { sequence: "Right"; enabled: win.edit; onActivated: backend.move(1) }
+    Shortcut { sequence: "Alt+Left"; enabled: win.edit; onActivated: backend.move(-0.1) }
+    Shortcut { sequence: "Alt+Right"; enabled: win.edit; onActivated: backend.move(0.1) }
+    Shortcut { sequence: "Shift+Left"; enabled: win.edit; onActivated: backend.extend(-0.1) }
+    Shortcut { sequence: "Shift+Right"; enabled: win.edit; onActivated: backend.extend(0.1) }
+    Shortcut { sequence: "Ctrl+Left"; enabled: win.edit; onActivated: backend.jump(-1) }
+    Shortcut { sequence: "Ctrl+Right"; enabled: win.edit; onActivated: backend.jump(1) }
+    Shortcut { sequence: "I"; enabled: win.edit; onActivated: backend.markIn() }
+    Shortcut { sequence: "O"; enabled: win.edit; onActivated: backend.markOut() }
+    Shortcut { sequence: "Esc"; enabled: win.edit; onActivated: backend.clearSelection() }
+    Shortcut { sequence: "X"; enabled: win.edit; onActivated: backend.cut() }
+    Shortcut { sequence: "Del"; enabled: win.edit; onActivated: backend.cut() }
+    Shortcut { sequence: "T"; enabled: win.edit; onActivated: backend.trim() }
+    Shortcut { sequence: "S"; enabled: win.edit; onActivated: backend.silence() }
+    Shortcut { sequence: "+"; enabled: win.edit; onActivated: backend.volume(1) }
+    Shortcut { sequence: "="; enabled: win.edit; onActivated: backend.volume(1) }
+    Shortcut { sequence: "-"; enabled: win.edit; onActivated: backend.volume(-1) }
+    Shortcut { sequence: "Ctrl+E"; enabled: win.edit && backend.ready; onActivated: exportPopup.open() }
+    Shortcut { sequence: "Ctrl+O"; enabled: win.edit; onActivated: win.openFile() }
+    Shortcut { sequence: "Ctrl+Z"; enabled: win.edit; onActivated: backend.undo() }
+    Shortcut { sequence: "Ctrl+Shift+Z"; enabled: win.edit; onActivated: backend.redo() }
+    Shortcut { sequence: "Ctrl++"; enabled: win.edit; onActivated: win.zoom(0.5, wave.width / 2) }
+    Shortcut { sequence: "Ctrl+="; enabled: win.edit; onActivated: win.zoom(0.5, wave.width / 2) }
+    Shortcut { sequence: "Ctrl+-"; enabled: win.edit; onActivated: win.zoom(2, wave.width / 2) }
+    Shortcut { sequence: "F"; enabled: win.edit; onActivated: backend.fade() }
+    Shortcut { sequence: "C"; enabled: win.edit; onActivated: backend.toggleClean() }
+    Shortcut { sequence: "P"; enabled: win.edit; onActivated: backend.pauses() }
+    Shortcut { sequence: "Shift+P"; enabled: win.edit && backend.ready; onActivated: pauseRule.open() }
+    Shortcut { sequence: "R"; enabled: win.keys; onActivated: win.record() }
 
     // Right-to-left languages mirror the window; the waveform itself keeps
     // time running left to right, like a ruler.
@@ -187,7 +209,7 @@ ApplicationWindow {
                     objectName: "wave"
                     anchors.fill: parent
                     anchors.margins: 8
-                    visible: backend.hasFile && backend.error === ""
+                    visible: backend.hasFile && backend.error === "" && !backend.recording
                     // Time runs left to right in every language.
                     LayoutMirroring.enabled: false
                     tape: backend
@@ -198,6 +220,7 @@ ApplicationWindow {
                     selectionColor: Qt.alpha(theme.accent, 0.22)
                     playheadColor: theme.foreground
                     rulerColor: win.mutedColor
+                    pauseColor: Qt.alpha(theme.colors.blue, 0.22)
 
                     // Click to place the playhead, drag to select, scroll to zoom.
                     MouseArea {
@@ -221,11 +244,52 @@ ApplicationWindow {
                     }
                 }
 
+                // Recording: the time so far and a level meter, in dB from -60.
+                ColumnLayout {
+                    objectName: "recorder"
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - 48, 480)
+                    visible: backend.recording
+                    spacing: 14
+
+                    Label {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        text: qsTr("Recording %1").arg(win.clockSeconds(backend.recordSeconds, false))
+                        font.pixelSize: 20
+                        font.bold: true
+                        font.features: { "tnum": 1 }
+                    }
+                    Rectangle {
+                        objectName: "meter"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 10
+                        radius: Math.min(5, theme.radius)
+                        color: theme.colors.selection
+                        // Time and level run left to right in every language.
+                        LayoutMirroring.enabled: false
+                        Rectangle {
+                            readonly property real db: backend.recordLevel > 0 ? 20 * Math.log10(backend.recordLevel) : -60
+                            width: parent.width * Math.max(0, Math.min(1, 1 + db / 60))
+                            height: parent.height
+                            radius: parent.radius
+                            color: db > -1 ? win.errorColor : theme.accent
+                        }
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        color: win.mutedColor
+                        text: qsTr("R stops and opens the recording. It is kept in ~/Music/Tape.")
+                        wrapMode: Text.Wrap
+                    }
+                }
+
                 // The empty state, or what went wrong, said plainly.
                 ColumnLayout {
                     anchors.centerIn: parent
                     width: Math.min(parent.width - 48, 560)
-                    visible: !wave.visible
+                    visible: !wave.visible && !backend.recording
                     spacing: 10
 
                     Label {
@@ -241,7 +305,7 @@ ApplicationWindow {
                     Label {
                         objectName: "empty"
                         Layout.fillWidth: true
-                        text: qsTr("Open a recording with Ctrl+O")
+                        text: qsTr("Open a recording with Ctrl+O, or record one with R")
                         color: win.mutedColor
                         wrapMode: Text.Wrap
                         horizontalAlignment: Text.AlignHCenter
@@ -272,6 +336,19 @@ ApplicationWindow {
                     visible: backend.removed > 0
                     color: win.mutedColor
                     text: qsTr("−%1 cut").arg(win.clock(backend.removed, false))
+                }
+                Label {
+                    objectName: "cleanState"
+                    visible: backend.ready && backend.clean
+                    color: backend.cleanHeard ? theme.accent : win.mutedColor
+                    text: backend.cleanHeard ? qsTr("Clean voice")
+                                             : qsTr("Cleaning the voice… %1%").arg(Math.round(backend.cleanProgress * 100).toLocaleString(Qt.locale(), 'f', 0))
+                }
+                Label {
+                    objectName: "pauses"
+                    visible: backend.ready && (backend.pauseCount > 0 || backend.findingPauses)
+                    color: theme.colors.blue
+                    text: backend.findingPauses ? qsTr("Finding pauses…") : qsTr("%n pauses marked", "", backend.pauseCount)
                 }
                 Label {
                     objectName: "message"
@@ -317,13 +394,18 @@ ApplicationWindow {
                     { keys: "←  →", action: qsTr("Move 1 second") },
                     { keys: "Alt+←  →", action: qsTr("Move 0.1 second") },
                     { keys: "Shift+←  →", action: qsTr("Select while moving") },
-                    { keys: "Ctrl+←  →", action: qsTr("Previous or next cut") },
+                    { keys: "Ctrl+←  →", action: qsTr("Previous or next cut or pause") },
                     { keys: "I  O", action: qsTr("Selection starts or ends here") },
                     { keys: "Esc", action: qsTr("Clear the selection") },
                     { keys: "X  Delete", action: qsTr("Cut the selection") },
                     { keys: "T", action: qsTr("Keep only the selection") },
                     { keys: "S", action: qsTr("Silence the selection") },
                     { keys: "+  −", action: qsTr("1 dB louder or quieter") },
+                    { keys: "F", action: qsTr("Fade the selection: in if it starts in the first half of the recording, out if in the second") },
+                    { keys: "C", action: qsTr("Clean voice on or off: less noise, even loudness") },
+                    { keys: "P", action: qsTr("Mark long pauses; again to shorten them") },
+                    { keys: "Shift+P", action: qsTr("How long a pause is, and what it shortens to") },
+                    { keys: "R", action: qsTr("Record from the microphone; again to stop") },
                     { keys: "Ctrl+Z", action: qsTr("Undo") },
                     { keys: "Ctrl+Shift+Z", action: qsTr("Redo") },
                     { keys: "Ctrl+E", action: qsTr("Export") },
@@ -436,7 +518,8 @@ ApplicationWindow {
         anchors.centerIn: Overlay.overlay
         modal: true
         focus: true
-        title: win.opening ? qsTr("Open another recording without exporting?") : qsTr("Quit without exporting?")
+        title: win.pending === "open" ? qsTr("Open another recording without exporting?")
+               : win.pending === "record" ? qsTr("Record without exporting?") : qsTr("Quit without exporting?")
         Material.roundedScale: theme.radius
         background: Rectangle {
             color: theme.background
@@ -469,13 +552,15 @@ ApplicationWindow {
             }
             Button {
                 objectName: "quitAnyway"
-                text: win.opening ? qsTr("Open anyway") : qsTr("Quit anyway")
+                text: win.pending === "open" ? qsTr("Open anyway") : win.pending === "record" ? qsTr("Record anyway") : qsTr("Quit anyway")
                 flat: true
                 Material.roundedScale: theme.radius
                 onClicked: {
                     quitDialog.close()
-                    if (win.opening) {
+                    if (win.pending === "open") {
                         backend.openDialog()
+                    } else if (win.pending === "record") {
+                        backend.record()
                     } else {
                         win.leaving = true
                         Qt.quit()
@@ -487,6 +572,119 @@ ApplicationWindow {
                 flat: true
                 Material.roundedScale: theme.radius
                 onClicked: quitDialog.close()
+            }
+        }
+    }
+
+    // Shift+P: how long a pause must be to be marked, and what P shortens it to.
+    Dialog {
+        id: pauseRule
+        objectName: "pauseRule"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        title: qsTr("Pauses")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        onOpened: {
+            longer.value = Math.round(backend.pauseLonger * 10)
+            target.value = Math.round(backend.pauseTarget * 10)
+            longer.forceActiveFocus()
+        }
+        onAccepted: backend.setPauseRule(longer.value / 10, target.value / 10)
+
+        GridLayout {
+            columns: 2
+            columnSpacing: 16
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            component Seconds: SpinBox {
+                editable: true
+                stepSize: 1
+                textFromValue: (value, locale) => Number(value / 10).toLocaleString(locale, 'f', 1)
+                valueFromText: (text, locale) => Math.round(Number.fromLocaleString(locale, text) * 10)
+                Keys.onReturnPressed: pauseRule.accept()
+                Keys.onEnterPressed: pauseRule.accept()
+            }
+
+            Label { text: qsTr("Mark pauses longer than (s)") }
+            Seconds { id: longer; objectName: "pauseLonger"; from: 2; to: 600 }
+            Label { text: qsTr("Shorten them to (s)") }
+            Seconds { id: target; objectName: "pauseTarget"; from: 0; to: Math.max(0, longer.value - 1) }
+        }
+
+        footer: DialogButtonBox {
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+            background: null
+            Button {
+                text: qsTr("Mark pauses")
+                flat: true
+                Material.roundedScale: theme.radius
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            Button {
+                text: qsTr("Cancel")
+                flat: true
+                Material.roundedScale: theme.radius
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+        }
+    }
+
+    // Edits kept from an earlier session of this same file.
+    Dialog {
+        id: continueDialog
+        objectName: "continueDialog"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        focus: true
+        closePolicy: Popup.NoAutoClose
+        title: qsTr("Continue where you left off?")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        ColumnLayout {
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+            Label {
+                Layout.preferredWidth: 380
+                wrapMode: Text.Wrap
+                text: qsTr("Tape kept your earlier edits to %1.").arg(backend.fileName)
+            }
+        }
+
+        footer: DialogButtonBox {
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+            background: null
+            Button {
+                objectName: "continueSaved"
+                text: qsTr("Continue")
+                flat: true
+                Material.roundedScale: theme.radius
+                onClicked: {
+                    continueDialog.close()
+                    backend.continueSaved()
+                }
+            }
+            Button {
+                text: qsTr("Start over")
+                flat: true
+                Material.roundedScale: theme.radius
+                onClicked: {
+                    continueDialog.close()
+                    backend.discardSaved()
+                }
             }
         }
     }
